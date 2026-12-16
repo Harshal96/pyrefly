@@ -508,6 +508,13 @@ pub(crate) struct CalcStack {
     /// computed in the current iteration. These are provisional until the SCC converges, so a
     /// calculation during which this count does not change used only final answers.
     scc_local_reads: Cell<u64>,
+    /// Counts reads of cold placeholders: the answers that members in progress give back in a
+    /// cold iteration. A placeholder knows less than the member's own answer, such as `Unknown`
+    /// for a recursive variable, or a store's value without the stored facet.
+    placeholder_reads: Cell<u64>,
+    /// The loop phi that `drive_unseeded_loop_phi` drives first, which is the one that a cold
+    /// iteration seeds (see `Scc::loop_phi_seeds`).
+    seeding_loop_phi: RefCell<Option<CalcId>>,
 }
 
 /// One active entry on `CalcStack`. Dropping the guard pops the entry and
@@ -548,6 +555,8 @@ impl CalcStack {
             pending_completed_scc: RefCell::new(None),
             next_scc_owner: Cell::new(0),
             scc_local_reads: Cell::new(0),
+            placeholder_reads: Cell::new(0),
+            seeding_loop_phi: RefCell::new(None),
         }
     }
 
@@ -1088,6 +1097,7 @@ impl CalcStack {
                 BindingAction::SccLocalAnswer(answer)
             }
             SccNodeStateKind::InProgressWithPlaceholder => {
+                self.record_placeholder_read();
                 let answer = self
                     .get_iteration_answer(answer_scope, current)
                     .expect("InProgressWithPlaceholder but no placeholder answer found");
@@ -1335,6 +1345,34 @@ impl CalcStack {
         None
     }
 
+    fn record_placeholder_read(&self) {
+        self.placeholder_reads.set(self.placeholder_reads.get() + 1);
+    }
+
+    fn placeholder_reads(&self) -> u64 {
+        self.placeholder_reads.get()
+    }
+
+    /// The entry of `loop_phi` in the top SCC's `Scc::loop_phi_seeds`.
+    fn loop_phi_seed(&self, loop_phi: &CalcId) -> Option<Option<TypeInfo>> {
+        self.scc_stack
+            .borrow()
+            .last()?
+            .loop_phi_seeds
+            .as_ref()?
+            .get(loop_phi)
+            .cloned()
+    }
+
+    fn set_loop_phi_seed(&self, loop_phi: &CalcId, seed: Option<TypeInfo>) {
+        if let Some(top_scc) = self.scc_stack.borrow_mut().last_mut() {
+            top_scc
+                .loop_phi_seeds
+                .get_or_insert_default()
+                .insert(loop_phi.dupe(), seed);
+        }
+    }
+
     /// Push an SCC onto the SCC stack.
     ///
     /// Used by the iteration driver between iterations: the SCC is popped,
@@ -1572,6 +1610,24 @@ struct Scc {
     /// iteration 0 on creation (Phase 0 discovery), then reset to
     /// iteration 1 by `reset_for_cold_start` when entering iterative solving.
     iterative: SccIterationState,
+    /// Seeds for loop phis that a cold iteration would otherwise answer from a placeholder.
+    ///
+    /// A cold iteration answers a loop phi with the answer of the value entering its loop. When
+    /// that value writes or narrows attributes or items and its calculation reads a placeholder,
+    /// such as that of a member that is in progress at that point, that answer can lack some of
+    /// the value's facets. A read of such a facet in the loop then reads the class's field, whose
+    /// placeholder can be `Unknown`, and the joins at the loop's head keep it in the fixpoint.
+    /// Such a loop phi gets an entry without a seed, and the SCC restarts cold: the next cold
+    /// iteration drives one such loop phi first, so that it reaches the entering value before
+    /// anything else does, and records that value's answer as its seed. The cold iterations after
+    /// that answer the loop phi with its seed, without reading the entering value, and warm
+    /// iterations are unchanged. Entries are never removed, and each restart seeds one, so the
+    /// restarts are bounded by twice the number of loop phis.
+    #[expect(
+        clippy::box_collection,
+        reason = "recursion repeats frames that hold an `Scc`, so the rarely used map is a pointer"
+    )]
+    loop_phi_seeds: Option<Box<BTreeMap<CalcId, Option<TypeInfo>>>>,
 }
 
 impl Display for Scc {
@@ -1628,6 +1684,7 @@ impl Scc {
                 recursion_breaks: BTreeSet::new(),
                 widened_returns: BTreeSet::new(),
             },
+            loop_phi_seeds: None,
         }
     }
 
@@ -1726,6 +1783,16 @@ impl Scc {
         self.bottom_pos_inclusive = self.bottom_pos_inclusive.min(other.bottom_pos_inclusive);
         if other.owner.id() < self.owner.id() {
             self.owner = other.owner;
+        }
+        for (loop_phi, seed) in other.loop_phi_seeds.into_iter().flat_map(|seeds| *seeds) {
+            let entry = self
+                .loop_phi_seeds
+                .get_or_insert_default()
+                .entry(loop_phi)
+                .or_insert(None);
+            if entry.is_none() {
+                *entry = seed;
+            }
         }
         // Retain both SCCs' generations while active calculations unwind.
         // This avoids copying answers that may eventually be stored without
@@ -1889,6 +1956,20 @@ impl Scc {
             self.iteration() >= 2,
             "advance_to_next_warm_iteration: iteration should be >= 2 after warm advance"
         );
+    }
+
+    /// The member loop phis that have entries without seeds (see `Scc::loop_phi_seeds`).
+    fn unseeded_loop_phis(&self) -> impl Iterator<Item = CalcId> + '_ {
+        self.loop_phi_seeds
+            .iter()
+            .flat_map(|seeds| seeds.iter())
+            .filter(|(loop_phi, seed)| seed.is_none() && self.node_state.contains_key(*loop_phi))
+            .map(|(loop_phi, _)| loop_phi.dupe())
+    }
+
+    /// The number of entries in `Scc::loop_phi_seeds`.
+    fn loop_phi_seed_count(&self) -> usize {
+        self.loop_phi_seeds.as_ref().map_or(0, |seeds| seeds.len())
     }
 
     /// Returns the current iteration number.
@@ -2252,22 +2333,20 @@ impl<Ans: LookupAnswer> TypeEnv for AnswersSolver<'_, '_, Ans> {
     /// May solve the declaration's default on demand. A default read while it is being computed
     /// is treated as absent.
     fn declared_default<'a>(&'a self, decl: &'a TParamDecl) -> Option<&'a Type> {
-        let module = LookupModule::Exact(decl.module);
-        let key = KeyTParamDefault(decl.id);
-        let default = self.get_from_module(module, &key);
+        let (default, calc) = self.get_from_module_with_calc_id(
+            LookupModule::Exact(decl.module),
+            &KeyTParamDefault(decl.id),
+        )?;
         // A default that is being computed, because it is on the stack or a member of an SCC
         // being solved, refers back to itself, directly (`class Foo[T = "Foo"]`) or through other
         // defaults. Using its placeholder or its previous answer would nest it one level deeper
         // on every fixpoint iteration, so the reference uses the gradual form of the parameter
         // instead. The default is read first, so that the cycle is recorded and every member of
         // it makes the same choice regardless of solve order.
-        if self
-            .calc_id(module, &key)
-            .is_some_and(|calc| self.stack().is_active(&calc))
-        {
+        if calc.is_some_and(|calc| self.stack().is_active(&calc)) {
             return None;
         }
-        default
+        Some(default)
     }
 
     /// May solve the declaration's variance on demand.
@@ -3082,7 +3161,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     self.current().record(
                         idx,
                         AnswerBox::new(raw_answer),
-                        self.retain_annotated_metadata_errors(range, local_errors),
+                        self.retain_unchecked_errors(range, local_errors),
                         trace_side_effects,
                     )
                 }
@@ -3091,7 +3170,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 SolveResult::Alias(target) => self.current().record_alias(
                     idx,
                     target,
-                    self.retain_annotated_metadata_errors(range, local_errors),
+                    self.retain_unchecked_errors(range, local_errors),
                     trace_side_effects,
                 ),
             }
@@ -3195,12 +3274,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             // requires the concrete type to resolve the binding table lookup.
             let key_binding = self.bindings().get::<Key>(*key_idx);
             if let Binding::LoopPhi(phi) = key_binding {
-                // Uses get_idx::<Key> explicitly since `phi.entering` is Idx<Key>.
-                let entering_answer = self.get_idx::<Key>(phi.entering);
+                let mut forced = self.loop_phi_cold_answer(current, phi.entering);
 
                 // Deep-force to resolve all type variables, matching the
                 // invariant that all iterative answers are deep-forced.
-                let mut forced = entering_answer.clone();
                 forced.visit_mut(&mut |x| self.current.solver().force_mut(x, self));
                 let answer = AnswerBox::new(forced);
 
@@ -3312,7 +3389,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let errors = if self.stack().is_cold_iteration() {
             None
         } else {
-            Some(self.retain_annotated_metadata_errors(range, local_errors))
+            Some(self.retain_unchecked_errors(range, local_errors))
         };
         let answer_erased = self.stack().set_iteration_node_done(
             self.answer_scope,
@@ -3549,6 +3626,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// each member's visitation order stable and visits each member at most
     /// once per pass.
     fn drive_all_iteration_members(&self) {
+        self.drive_unseeded_loop_phi();
         while let Some(id) = self.stack().next_fresh_member() {
             self.drive_member(&id);
             // If the member is still Fresh after driving, the drive returned
@@ -3560,6 +3638,29 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             ) {
                 self.stack().remove_unstarted_iteration_member(&id);
             }
+        }
+    }
+
+    /// Drive a loop phi to seed before the other members (see `Scc::loop_phi_seeds`). The
+    /// `#[inline(never)]` annotation keeps the frame of `drive_all_iteration_members`, which
+    /// nested SCCs repeat, small.
+    #[inline(never)]
+    fn drive_unseeded_loop_phi(&self) {
+        let unseeded = self
+            .stack()
+            .scc_stack
+            .borrow()
+            .last()
+            .and_then(|scc| scc.unseeded_loop_phis().next());
+        if let Some(id) = unseeded
+            && matches!(
+                self.stack().get_iteration_node_state(&id),
+                Some(SccNodeStateKind::Fresh)
+            )
+        {
+            let outer = self.stack().seeding_loop_phi.replace(Some(id.dupe()));
+            self.drive_member(&id);
+            *self.stack().seeding_loop_phi.borrow_mut() = outer;
         }
     }
 
@@ -3591,6 +3692,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         loop {
             let answer_scope = AnswerScope::new();
             let solver = self.for_answer_scope(&answer_scope);
+            let loop_phi_seeds = scc.loop_phi_seed_count();
+            let seeding = scc.unseeded_loop_phis().next().is_some();
 
             // Push the SCC back onto the stack for this iteration.
             solver.stack().push_scc(scc);
@@ -3620,6 +3723,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             if needs_demotion {
                 demotions += 1;
                 check_demotion_limit(demotions, &scc.detected_at);
+                scc.reset_for_cold_start();
+                continue;
+            }
+
+            // A cold iteration that found loop phis to seed restarts to seed them, and one that
+            // seeded them restarts to use the seeds (see `Scc::loop_phi_seeds`).
+            if scc.iteration() == 1 && (seeding || scc.loop_phi_seed_count() > loop_phi_seeds) {
                 scc.reset_for_cold_start();
                 continue;
             }
@@ -3688,6 +3798,43 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         self.commit_final_answers(scc);
     }
 
+    /// The answer of the loop phi `current`, whose loop the value `entering` enters, in a cold
+    /// iteration: its seed if it has one, and otherwise the entering value's answer (see
+    /// `Scc::loop_phi_seeds`). The `#[inline(never)]` annotation keeps the frame of
+    /// `calculate_and_record_answer_iterative`, which recursion repeats, small.
+    #[inline(never)]
+    fn loop_phi_cold_answer(&self, current: &CalcId, entering: Idx<Key>) -> TypeInfo {
+        let seed = self.stack().loop_phi_seed(current);
+        if let Some(Some(seed)) = seed {
+            return seed;
+        }
+        let reads = self.stack().placeholder_reads();
+        let answer = self.get_idx(entering).clone();
+        if seed.is_some() {
+            // Only the loop phi that this iteration drives first takes its seed: another one can
+            // be reached while that one is in progress, so its entering value can read a
+            // placeholder too. It takes its seed when a later iteration drives it first.
+            if self.stack().seeding_loop_phi.borrow().as_ref() == Some(current) {
+                self.stack()
+                    .set_loop_phi_seed(current, Some(answer.clone()));
+            }
+        } else if self.stack().placeholder_reads() != reads
+            // The types of attributes and items depend on the class's fields, which can depend
+            // on the loop's body.
+            && (answer.has_facets()
+                || matches!(
+                    self.bindings().get(entering),
+                    Binding::AssignToAttribute(_)
+                        | Binding::AssignToSubscript(_)
+                        | Binding::Delete(_)
+                        | Binding::ClearFacets(_)
+                ))
+        {
+            self.stack().set_loop_phi_seed(current, None);
+        }
+        answer
+    }
+
     /// Finalize a recursive answer. This takes the raw value produced by `K::solve` and calls
     /// `K::record_recursive` in order to:
     /// - ensure that the `Variables` map in `solver.rs` is updated
@@ -3731,10 +3878,18 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if let Some(answer) = self.current().get_idx(idx) {
             return answer;
         }
-        // Create a recursive placeholder and store it only in SCC-local state.
+        // Create a placeholder and store it only in SCC-local state. A binding whose answer is
+        // partly known without the cycle gives that part back, and needs no recursive variable.
         let binding = self.bindings().get(idx);
-        let rec = K::create_recursive(self, binding);
-        let answer = AnswerBox::new(K::promote_recursive(self.heap, rec));
+        self.stack().record_placeholder_read();
+        let (rec, answer) = match K::cold_placeholder(self, binding) {
+            Some(answer) => (Var::ZERO, answer),
+            None => {
+                let rec = K::create_recursive(self, binding);
+                (rec, K::promote_recursive(self.heap, rec))
+            }
+        };
+        let answer = AnswerBox::new(answer);
         self.stack()
             .set_iteration_placeholder(self.answer_scope, current, rec, AnyAnswer::new::<K>(answer))
             .downcast_ref::<K::Answer>()
@@ -3854,18 +4009,28 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    /// The calculation of `k` in `module` (see `LookupAnswer::calc_id`).
-    fn calc_id<K: Keyed + Exported>(&self, module: LookupModule, k: &K) -> Option<CalcId>
+    /// Like `get_from_module`, and also the calculation of `k` in `module` (see
+    /// `LookupAnswer::get_with_calc_id`).
+    fn get_from_module_with_calc_id<K: Solve<Ans> + Exported>(
+        &self,
+        module: LookupModule,
+        k: &K,
+    ) -> Option<(&'answer K::Answer, Option<CalcId>)>
     where
+        AnswerTable: TableKeyed<K, Value = AnswerEntry<K>>,
         BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
+        SolutionsTable: TableKeyed<K, Value = SolutionsEntry<K>>,
     {
         if let LookupModule::Exact(key) = module
             && key.exact() == self.module().key().exact()
         {
+            // As in `get_from_module`, the key can be missing from our own bindings.
             let idx = self.bindings().key_to_idx_hashed_opt(Hashed::new(k))?;
-            Some(CalcId(self.answers.handle().dupe(), K::to_anyidx(idx)))
+            let calc = CalcId(self.answers.handle().dupe(), K::to_anyidx(idx));
+            Some((self.get_idx(idx), Some(calc)))
         } else {
-            self.answers.calc_id(module, k)
+            self.answers
+                .get_with_calc_id(module, k, self.thread_state, self.answer_scope)
         }
     }
 
@@ -4257,6 +4422,22 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         self.unions(res)
     }
 
+    /// Like `distribute_over_union`, but also calls `f` on `Never`, which `distribute_over_union`
+    /// treats as an empty union. Use this when `f` infers the other operands of an expression, so
+    /// that they are checked even when this operand is `Never`. The result for `Never` is `Never`.
+    pub(crate) fn distribute_over_union_or_never(
+        &self,
+        ty: &Type,
+        mut f: impl FnMut(&Type) -> Type,
+    ) -> Type {
+        if ty.is_never() {
+            f(ty);
+            ty.clone()
+        } else {
+            self.distribute_over_union(ty, f)
+        }
+    }
+
     pub(crate) fn map_over_union(&self, ty: &Type, f: impl FnMut(&Type)) {
         struct Data<'ctx, 'answer, 'solver, Ans: LookupAnswer, F: FnMut(&Type)> {
             /// The `self` of `AnswersSolver`
@@ -4379,14 +4560,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         self.heap.mk_any_error()
     }
 
-    /// Bindings inside `Annotated` metadata are not type-checked, but names in them must still
-    /// resolve, so only name resolution errors are kept for them.
-    fn retain_annotated_metadata_errors(
-        &self,
-        range: TextRange,
-        errors: ErrorCollector,
-    ) -> ErrorCollector {
-        if !self.bindings().in_annotated_metadata(range) {
+    /// Bindings inside `Annotated` metadata or inactive code are not type-checked, but names in
+    /// them must still resolve, so only name resolution errors are kept for them.
+    fn retain_unchecked_errors(&self, range: TextRange, errors: ErrorCollector) -> ErrorCollector {
+        let bindings = self.bindings();
+        if !bindings.in_annotated_metadata(range) && !bindings.in_inactive_code(range) {
             return errors;
         }
         let kept = self.error_collector();
@@ -4613,6 +4791,7 @@ mod scc_tests {
                 recursion_breaks: BTreeSet::new(),
                 widened_returns: BTreeSet::new(),
             },
+            loop_phi_seeds: None,
         }
     }
 
@@ -5273,6 +5452,7 @@ mod scc_tests {
                     recursion_breaks: BTreeSet::new(),
                     widened_returns: BTreeSet::new(),
                 },
+                loop_phi_seeds: None,
             }
         };
 
@@ -5293,6 +5473,7 @@ mod scc_tests {
                     recursion_breaks: BTreeSet::new(),
                     widened_returns: BTreeSet::new(),
                 },
+                loop_phi_seeds: None,
             }
         };
 

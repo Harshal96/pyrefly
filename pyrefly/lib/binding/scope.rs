@@ -8,6 +8,7 @@
 mod flow;
 
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::cmp::max;
 use std::fmt::Debug;
 use std::iter;
@@ -37,16 +38,20 @@ use ruff_python_ast::BoolOp;
 use ruff_python_ast::Expr;
 use ruff_python_ast::ExprAttribute;
 use ruff_python_ast::ExprBoolOp;
+use ruff_python_ast::ExprContext;
 use ruff_python_ast::ExprName;
 use ruff_python_ast::ExprUnaryOp;
 use ruff_python_ast::ExprYield;
 use ruff_python_ast::ExprYieldFrom;
 use ruff_python_ast::Identifier;
+use ruff_python_ast::Parameters;
 use ruff_python_ast::Stmt;
 use ruff_python_ast::StmtReturn;
 use ruff_python_ast::UnaryOp;
 use ruff_python_ast::comparable::ComparableExpr;
 use ruff_python_ast::name::Name;
+use ruff_python_ast::visitor::Visitor;
+use ruff_python_ast::visitor::walk_stmt;
 use ruff_text_size::Ranged;
 use ruff_text_size::TextRange;
 use ruff_text_size::TextSize;
@@ -61,6 +66,7 @@ use crate::binding::binding::Binding;
 use crate::binding::binding::BranchInfo;
 use crate::binding::binding::ClassFieldDefinition;
 use crate::binding::binding::ExprOrBinding;
+use crate::binding::binding::IsAsync;
 use crate::binding::binding::Key;
 use crate::binding::binding::KeyAbstractClassCheck;
 use crate::binding::binding::KeyAnnotation;
@@ -102,12 +108,19 @@ use crate::binding::function::SelfAssignments;
 use crate::binding::narrow::AtomicNarrowOp;
 use crate::binding::narrow::ExcludedNonePair;
 use crate::binding::narrow::ExcludedNonePairs;
+use crate::binding::narrow::NarrowOp;
 use crate::binding::narrow::NarrowOps;
+use crate::binding::raises::Op;
+use crate::binding::raises::Raise;
+use crate::binding::raises::raise_flags;
 use crate::binding::scope::flow::Delta;
 use crate::binding::scope::flow::Mark;
 use crate::binding::scope::flow::NameId;
 use crate::binding::scope::flow::PathFacts;
+use crate::binding::scope::flow::RaiseKind;
+use crate::binding::scope::flow::RaisePoint;
 use crate::binding::scope::flow::ScopeFlow;
+use crate::binding::stmt::LoopNames;
 use crate::export::definitions::Definition;
 use crate::export::definitions::DefinitionSites;
 use crate::export::definitions::DefinitionStyle;
@@ -141,16 +154,14 @@ pub(crate) enum NameReadInfo {
         /// Whether the name is a member of an enclosing class. Only a postponed read finds a
         /// class member this way.
         is_class_scope: bool,
-        implicit_builtin_module: Option<ModuleName>,
+        implicit_import_module: Option<ModuleName>,
     },
-    /// No such name is defined in the current scope stack, but it resolves to an implicit
-    /// builtin defined by `module` (e.g. `len` from `builtins`). The binding has not been
+    /// No such name is defined in the current scope stack, but it resolves to an implicit import
+    /// of a builtin defined by `module` (e.g. `len` from `builtins`). The binding has not been
     /// materialized yet; a caller that wants to use it must do so explicitly (see
-    /// `BindingsBuilder::materialize_implicit_builtin_name`). Callers that only care about
+    /// `BindingsBuilder::materialize_implicit_import`). Callers that only care about
     /// lexically-defined names should treat this the same as `NotFound`.
-    ImplicitBuiltin { module: ModuleName },
-    /// The name resolves to a type parameter outside the current class's scope.
-    OuterClassTypeParameter { key: Key },
+    ImplicitImport { module: ModuleName },
     /// No such name is defined in the current scope stack, and it is not a builtin.
     NotFound,
 }
@@ -313,9 +324,12 @@ enum StaticStyle {
     /// I am either a module import, like `import foo`, or a name defined by a wildcard import
     MergeableImport,
     /// I am an implicit fallback import from `builtins` or `__builtins__`.
-    ImplicitBuiltinImport(ModuleName),
-    /// I am a name that might be a scoped legacy type parameter.
-    PossibleLegacyTParam,
+    ImplicitImport(ModuleName),
+    /// I am a name of the module that the module's own statements do not define, but that a
+    /// function or class body declares `global` and binds (see `Definitions::nested_globals`).
+    /// Lookups are anywhere-style, and the `Anywhere` joins every value that those bodies bind.
+    /// `one_body` says whether only one body binds me.
+    NestedGlobal { one_body: bool },
 }
 
 /// Information about a mutable capture.
@@ -330,9 +344,9 @@ enum StaticStyle {
 struct MutableCapture {
     kind: MutableCaptureKind,
     original: Result<Box<StaticInfo>, MutableCaptureError>,
-    /// Does the declaring scope itself give the name a value (e.g. `global x; x = 1`)?
-    /// Such a capture creates the outer-scope name instead of requiring one to exist.
-    has_value_definition: bool,
+    /// Is the captured name an enclosing function's local that never has a value (see
+    /// `Scope::unbound_locals`)?
+    target_never_bound: bool,
 }
 
 impl MutableCapture {
@@ -370,9 +384,9 @@ impl StaticStyle {
             Self::Delete
             | Self::ImplicitGlobal
             | Self::MergeableImport
-            | Self::ImplicitBuiltinImport(_)
-            | Self::PossibleLegacyTParam
-            | Self::ScopedTypeParam => None,
+            | Self::ImplicitImport(_)
+            | Self::ScopedTypeParam
+            | Self::NestedGlobal { .. } => None,
         }
     }
 
@@ -390,19 +404,21 @@ impl StaticStyle {
             match &definition.style {
                 DefinitionStyle::Delete => Self::Delete,
                 DefinitionStyle::MutableCapture(kind) => {
-                    let original =
-                        scopes.map_or(Result::Err(MutableCaptureError::NotFound), |scopes| {
+                    let (original, target_never_bound) = scopes.map_or(
+                        (Result::Err(MutableCaptureError::NotFound), false),
+                        |scopes| {
                             scopes.look_up_name_for_mutable_capture(
                                 name,
                                 *kind,
                                 lookup,
                                 current_module,
                             )
-                        });
+                        },
+                    );
                     Self::MutableCapture(MutableCapture {
                         kind: *kind,
                         original,
-                        has_value_definition: definition.sites.binds_value(),
+                        target_never_bound,
                     })
                 }
                 DefinitionStyle::Annotated(.., ann) => {
@@ -435,23 +451,24 @@ impl StaticInfo {
             })
         };
         match self.style {
-            StaticStyle::Anywhere(..) => Key::Anywhere(Box::new((name.clone(), self.range))),
+            StaticStyle::Anywhere(..) | StaticStyle::NestedGlobal { .. } => {
+                Key::Anywhere(Box::new((name.clone(), self.range)))
+            }
             StaticStyle::Delete => Key::Delete(self.range),
             StaticStyle::MutableCapture(..) => Key::MutableCapture(short_identifier()),
-            StaticStyle::MergeableImport | StaticStyle::ImplicitBuiltinImport(_) => {
+            StaticStyle::MergeableImport | StaticStyle::ImplicitImport(_) => {
                 Key::Import(Box::new((name.clone(), self.range)))
             }
             StaticStyle::ImplicitGlobal => Key::ImplicitGlobal(Box::new(name.clone())),
             StaticStyle::SingleDef(..) | StaticStyle::ScopedTypeParam => {
                 Key::Definition(short_identifier())
             }
-            StaticStyle::PossibleLegacyTParam => Key::PossibleLegacyTParam(self.range),
         }
     }
 
-    fn implicit_builtin_module(&self) -> Option<ModuleName> {
+    fn implicit_import_module(&self) -> Option<ModuleName> {
         match self.style {
-            StaticStyle::ImplicitBuiltinImport(module) => Some(module),
+            StaticStyle::ImplicitImport(module) => Some(module),
             _ => None,
         }
     }
@@ -459,10 +476,17 @@ impl StaticInfo {
     fn as_name_write_info(&self) -> NameWriteInfo {
         NameWriteInfo {
             annotation: self.annotation(),
-            anywhere_range: if matches!(self.style, StaticStyle::Anywhere(..)) {
-                Some(self.range)
-            } else {
-                None
+            anywhere_range: match &self.style {
+                StaticStyle::Anywhere(..) => Some(self.range),
+                // A body that declares a name of the module `global` binds it in the module.
+                StaticStyle::MutableCapture(MutableCapture {
+                    kind: MutableCaptureKind::Global,
+                    original: Ok(original),
+                    ..
+                }) if matches!(original.style, StaticStyle::NestedGlobal { .. }) => {
+                    Some(original.range)
+                }
+                _ => None,
             },
         }
     }
@@ -526,30 +550,22 @@ impl Static {
                     found.last_range = last_range;
                 }
                 found.sites = found.sites.merge(sites);
-                if matches!(style, StaticStyle::PossibleLegacyTParam) {
-                    // Static scopes are keyed by name, so `foo.T` and `foo.P` must share the
-                    // `foo` entry. The caller links their bindings before each upsert, making
-                    // the last entry the chain head while preserving all attribute narrows.
-                    found.style = style;
-                    found.range = range;
-                } else {
-                    let annotation = found.annotation().or_else(|| style.annotation());
-                    // This logic is hit when a name is a parameter
-                    //
-                    // We try to handle parameters that are also bound by the body in the same way that `Definitions`
-                    // would have handled an assignment that preceded all other definitions:
-                    // - A parameter that only gets deleted is similar to a single-assignment name.
-                    // - A mutable capture that is also a parameter is illegal, but for consistency
-                    //   we treat it like a mutable capture.
-                    match &style {
-                        StaticStyle::Delete => {}
-                        StaticStyle::MutableCapture(..) => {
-                            found.style = style;
-                            found.range = range;
-                        }
-                        _ => {
-                            found.style = StaticStyle::Anywhere(annotation);
-                        }
+                let annotation = found.annotation().or_else(|| style.annotation());
+                // This logic is hit when a name is a parameter
+                //
+                // We try to handle parameters that are also bound by the body in the same way that `Definitions`
+                // would have handled an assignment that preceded all other definitions:
+                // - A parameter that only gets deleted is similar to a single-assignment name.
+                // - A mutable capture that is also a parameter is illegal, but for consistency
+                //   we treat it like a mutable capture.
+                match &style {
+                    StaticStyle::Delete => {}
+                    StaticStyle::MutableCapture(..) => {
+                        found.style = style;
+                        found.range = range;
+                    }
+                    _ => {
+                        found.style = StaticStyle::Anywhere(annotation);
                     }
                 }
             }
@@ -560,6 +576,11 @@ impl Static {
     /// Returns the set of implicit captures (names read but not locally defined),
     /// the fallback builtins shadowed by module definitions, the set of all Final
     /// names, Final string values, and the last statement containing finally or a class scope.
+    ///
+    /// For a function body, `unreachable_locals` collects the names that only the suites
+    /// this configuration rules out bind, with the range of a definition and whether they never
+    /// have a value: they are local, but have no binding, and unless a nested function declares
+    /// them `nonlocal`, nothing ever gives them a value, so a read reports them as uninitialized.
     fn stmts(
         &mut self,
         x: &[Stmt],
@@ -569,6 +590,7 @@ impl Static {
         sys_info: SysInfo,
         get_annotation_idx: &mut impl FnMut(ShortIdentifier) -> Idx<KeyAnnotation>,
         scopes: Option<&Scopes>,
+        unreachable_locals: Option<&mut Vec<(Name, TextRange, bool)>>,
     ) -> (
         SmallSet<Name>,
         SmallMap<Name, ModuleName>,
@@ -576,18 +598,28 @@ impl Static {
         SmallMap<Name, String>,
         Option<TextRange>,
     ) {
-        let mut d = Definitions::new(
-            x,
-            module_info.name(),
-            module_info.path().is_init(),
-            top_level,
-            sys_info,
-        );
+        // Only a function body that runs has locals that only ruled-out code binds.
+        let mut d = if unreachable_locals.is_some() && !module_info.path().is_interface() {
+            Definitions::new_function_body(
+                x,
+                module_info.name(),
+                module_info.path().is_init(),
+                sys_info,
+            )
+        } else {
+            Definitions::new(
+                x,
+                module_info.name(),
+                module_info.path().is_init(),
+                top_level,
+                sys_info,
+            )
+        };
         if top_level {
             d.inject_implicit_globals();
         }
 
-        let implicit_captures = d.implicit_captures();
+        let mut implicit_captures = d.implicit_captures();
         let mut shadowed_implicit_builtins = SmallMap::new();
 
         let mut all_wildcards = Vec::with_capacity(d.import_all.len());
@@ -625,6 +657,32 @@ impl Static {
             );
             self.upsert(name, range, style, first_range, last_range, sites);
         }
+        if let Some(unreachable_locals) = unreachable_locals
+            && let Some(ruled_out) = d.ruled_out
+            && !ruled_out.unreachable_names.is_empty()
+        {
+            // A nested function that declares the name `nonlocal` and binds it may give it a
+            // value.
+            let nonlocal_names = nested_nonlocal_writes(x, module_info, sys_info);
+            for (name, range) in ruled_out.unreachable_names {
+                let name = Hashed::new(name);
+                // A parameter or a reachable definition already makes the name local.
+                if self.0.get_hashed(name.as_ref()).is_some() {
+                    continue;
+                }
+                implicit_captures.shift_remove(name.key());
+                let never_bound = !nonlocal_names.contains(name.key());
+                unreachable_locals.push((name.key().clone(), range, never_bound));
+                self.upsert(
+                    name,
+                    range,
+                    StaticStyle::SingleDef(None),
+                    range,
+                    range,
+                    DefinitionSites::NoValue,
+                );
+            }
+        }
         for (module, range, wildcard) in all_wildcards {
             // Builtins are a fallback, so they should never shadow an existing definition.
             let skip_existing =
@@ -642,6 +700,28 @@ impl Static {
                     range,
                     DefinitionSites::SomeValue,
                 )
+            }
+        }
+        if top_level {
+            for (name, (range, one_body)) in Definitions::nested_globals(
+                x,
+                module_info.name(),
+                module_info.path().is_init(),
+                sys_info,
+            ) {
+                // A builtin needs no definition to exist.
+                if !self.0.contains_key(&name)
+                    && builtin_module_for_name(lookup, module_info.name(), &name).is_none()
+                {
+                    self.upsert(
+                        Hashed::new(name),
+                        range,
+                        StaticStyle::NestedGlobal { one_body },
+                        range,
+                        range,
+                        DefinitionSites::SomeValue,
+                    );
+                }
             }
         }
         let final_names = d.final_names.keys().cloned().collect();
@@ -674,6 +754,93 @@ impl Static {
     }
 }
 
+/// The names of `body`'s scope that a function or a class nested in it may give a value: those it
+/// declares `nonlocal` and binds, directly or through a scope nested in it.
+fn nested_nonlocal_writes(
+    body: &[Stmt],
+    module_info: &Module,
+    sys_info: SysInfo,
+) -> SmallSet<Name> {
+    /// The bodies of the functions and classes nested directly in a body, with the parameters
+    /// of each function.
+    #[derive(Default)]
+    struct ScopeFinder<'a> {
+        scopes: Vec<(&'a [Stmt], Option<&'a Parameters>)>,
+    }
+    impl<'a> Visitor<'a> for ScopeFinder<'a> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                Stmt::FunctionDef(x) => self.scopes.push((&x.body, Some(&x.parameters))),
+                Stmt::ClassDef(x) => self.scopes.push((&x.body, None)),
+                _ => walk_stmt(self, stmt),
+            }
+        }
+
+        // Only a statement declares a name `nonlocal`.
+        fn visit_expr(&mut self, _: &'a Expr) {}
+    }
+    let mut finder = ScopeFinder::default();
+    finder.visit_body(body);
+    let mut writes = SmallSet::new();
+    for (scope_body, parameters) in finder.scopes {
+        // A body's declarations include those in the suites the configuration rules out, and a
+        // function's locals include the names that only such a suite binds.
+        let Definitions {
+            definitions,
+            ruled_out,
+            ..
+        } = if parameters.is_some() {
+            Definitions::new_function_body(
+                scope_body,
+                module_info.name(),
+                module_info.path().is_init(),
+                sys_info,
+            )
+        } else {
+            Definitions::new(
+                scope_body,
+                module_info.name(),
+                module_info.path().is_init(),
+                false,
+                sys_info,
+            )
+        };
+        let declares_nonlocal = |name: &Name| {
+            definitions.get(name).is_some_and(|definition| {
+                matches!(
+                    definition.style,
+                    DefinitionStyle::MutableCapture(MutableCaptureKind::Nonlocal)
+                )
+            })
+        };
+        writes.extend(
+            definitions
+                .iter()
+                .filter(|(name, definition)| {
+                    declares_nonlocal(name) && definition.sites.binds_value()
+                })
+                .map(|(name, _)| name.clone()),
+        );
+        // A deeper `nonlocal` declaration refers to this scope's name if this scope is a function
+        // that has the name as a local; a class scope is skipped.
+        writes.extend(
+            nested_nonlocal_writes(scope_body, module_info, sys_info)
+                .into_iter()
+                .filter(|name| {
+                    parameters.is_none_or(|parameters| {
+                        !parameters.includes(name.as_str())
+                            && (declares_nonlocal(name)
+                                || !(definitions.contains_key(name)
+                                    || ruled_out.as_ref().is_some_and(|ruled_out| {
+                                        ruled_out.unreachable_names.contains_key(name)
+                                    })))
+                    })
+                }),
+        );
+    }
+    writes
+}
+
 /// How control flow left a point in the program. Only an exception can be swallowed
 /// by an enclosing `with`: `__exit__` also runs for `return`/`break`/`continue`, but
 /// its return value is ignored, so those always leave the `with`.
@@ -703,6 +870,9 @@ impl TerminationKind {
 /// chain, breaking the recursion, and the next narrow narrows the value, starting a new
 /// chain. This is checked in `FlowInfo::capped_value()`.
 const MAX_FLOW_NARROW_DEPTH: usize = 100;
+
+/// How deep a loop's back edge is searched through nested merges for the loop-head phi.
+const MAX_BACK_EDGE_MERGE_DEPTH: usize = 4;
 
 /// Flow information about a name. At least one of `narrow` and `value` will always
 /// be non-None (although in some cases the value may have FlowStyle::Uninitialized,
@@ -786,8 +956,26 @@ pub(crate) struct GuardedInitialization {
     test: AtomicNarrowOp,
     guard_value: FlowIdx,
     name: Name,
+    /// The branch value, if this fact also justifies type narrowing.
+    value: Option<GuardedValue>,
     /// Whether a narrow has guaranteed `test` on every path to this point in the flow.
     active: bool,
+}
+
+/// A branch value and the guard and merged assignment to which it applies.
+#[derive(Debug, Clone, PartialEq)]
+struct GuardedValue {
+    guard: Idx<Key>,
+    value: Idx<Key>,
+    merged_value: FlowIdx,
+}
+
+/// Assignments selected by a branch, before its siblings have been merged.
+pub(crate) struct GuardedBranch {
+    guard: Name,
+    test: AtomicNarrowOp,
+    guard_value: FlowIdx,
+    values: Vec<(Name, Idx<Key>)>,
 }
 
 /// Compares facts regardless of whether they are active. The cheap fields come first, so
@@ -922,6 +1110,67 @@ impl FlowInfo {
         }
     }
 
+    /// The entry at a loop's head of a name that the path entering the loop left unset: the value
+    /// the loop's back edges carry, if any, and unset on the first iteration.
+    /// `unset` is the name's value entering the loop, which solves to `Never`: the phi starts from
+    /// it. `bound` says whether the loop binds the name. If it does not, no back edge carries a
+    /// value of it, so it is unset at the head, as it was entering the loop.
+    fn unset_at_head(head: FlowIdx, unset: Idx<Key>, bound: bool) -> Self {
+        Self {
+            value: Some(FlowValue {
+                idx: head,
+                style: if bound {
+                    FlowStyle::PossiblyUninitialized
+                } else {
+                    FlowStyle::Uninitialized
+                },
+            }),
+            narrow: None,
+            narrow_depth: 0,
+            loop_prior: FlowIdx::Key(unset),
+            facet_writes: None,
+        }
+    }
+
+    /// Whether this is the entry that `unset_at_head` made at the head of one of the open
+    /// `loops`, for a name that the path entering the loop left unset.
+    fn is_unset_at_head(&self, loops: &[Loop]) -> bool {
+        let Some(FlowValue {
+            idx: FlowIdx::LoopHead(head),
+            ..
+        }) = &self.value
+        else {
+            return false;
+        };
+        self.narrow.is_none()
+            && loops.iter().any(|open| {
+                open.head == *head
+                    && open
+                        .unset
+                        .is_some_and(|unset| self.loop_prior == FlowIdx::Key(unset))
+            })
+    }
+
+    /// Whether this is the entry of `name`, which the path entering one of the open `loops` left
+    /// unset, and which nothing has written or narrowed since: the entry `unset_at_head` made at
+    /// that loop's head, or the head entry that it gave a loop nested in that one. Either has that
+    /// loop's unset value as its prior, and the value of an open loop's head.
+    fn left_unset_entering(&self, name: &Name, loops: &[Loop], loop_heads: &[LoopHead]) -> bool {
+        self.narrow.is_none()
+            && loops.iter().any(|open| {
+                open.unset
+                    .is_some_and(|unset| self.loop_prior == FlowIdx::Key(unset))
+            })
+            && self.value.as_ref().is_some_and(|value| {
+                loops.iter().any(|open| match value.idx {
+                    FlowIdx::LoopHead(head) => head == open.head,
+                    FlowIdx::Key(idx) => {
+                        loop_heads[open.head.0 as usize].phis().get(name) == Some(&idx)
+                    }
+                })
+            })
+    }
+
     fn new_narrow(idx: Idx<Key>) -> Self {
         Self {
             value: None,
@@ -1001,6 +1250,21 @@ impl FlowInfo {
     /// Whether this is `base`, unchanged.
     fn is_unchanged_from(&self, base: &FlowInfo) -> bool {
         self == base
+    }
+
+    /// Whether `initialized` is `Initialized`, without building the status.
+    fn is_settled(&self) -> bool {
+        self.value().is_none_or(|v| {
+            !matches!(
+                v.style,
+                FlowStyle::MaybeInitialized(_)
+                    | FlowStyle::Uninitialized
+                    | FlowStyle::ClassField {
+                        initial_value: None
+                    }
+                    | FlowStyle::PossiblyUninitialized
+            )
+        })
     }
 
     fn initialized(&self) -> InitializationStatus {
@@ -1308,8 +1572,9 @@ fn is_attribute_defining_method(method_name: &Name, class_name: &Name) -> bool {
     {
         true
     } else {
-        (class_name.contains("Test") || class_name.contains("test"))
-            && is_test_setup_method(method_name)
+        // The method name is cheaper to check than the class name is to search.
+        is_test_setup_method(method_name)
+            && (class_name.contains("Test") || class_name.contains("test"))
     }
 }
 
@@ -1512,11 +1777,8 @@ impl ScopeMethod {
 #[derive(Clone, Debug)]
 enum ScopeKind {
     /// Scope wrapping the type parameters + (for classes) base list of a class or function
-    /// definition. `class_scope` is true for a class definition — used so that a class's legacy
-    /// type parameters are not visible from within a nested class.
-    Annotation {
-        class_scope: bool,
-    },
+    /// definition.
+    Annotation,
     Class(ScopeClass),
     Comprehension,
     Function(ScopeFunction),
@@ -1531,6 +1793,14 @@ pub(crate) enum LoopExit {
     Break,
     #[display("continue")]
     Continue,
+}
+
+/// How a flow leaves the statements it is in early.
+#[derive(Clone, Copy, Debug)]
+enum Jump {
+    Return,
+    Raise,
+    Loop(LoopExit),
 }
 
 /// How the path out of a `while` loop takes a name from the false path of the loop's test.
@@ -1552,9 +1822,16 @@ struct Loop {
     /// The head every name entering the loop shares (see `FlowIdx::LoopHead`).
     head: LoopHeadId,
     range: TextRange,
+    /// The end of the loop's body, where its `else` clause starts, set when the loop is torn down.
+    body_end: TextSize,
     /// The targets of a `for` loop's header, which every iteration rebinds, so they need no
     /// loop-head phi.
     header_targets: SmallSet<Name>,
+    /// The names the loop deletes (see `LoopNames::deleted`) that are set when it starts, each
+    /// with the node of the merge at its head at which it becomes unset, on the paths through the
+    /// body that delete it and go on to the next iteration, and the key of those paths'
+    /// termination (`Key::LoopDeletion`), which is bound when the loop ends.
+    deleted: SmallMap<Name, (UnsetNodeId, Idx<Key>)>,
     exits: Vec<(LoopExit, Delta)>,
     /// The entries at the head of the names the loop mentions, by id.
     head_entries: Vec<(NameId, FlowInfo)>,
@@ -1566,6 +1843,9 @@ struct Loop {
     test_exit_narrows: NarrowOps,
     /// The relations the test's false path established.
     test_exit_pairs: ExcludedNonePairs,
+    /// The names the test read where they may be unset. The test reads them again on the path
+    /// out of the loop, which leaves right after it, so that path counts them as initialized.
+    test_exit_checked: Vec<Name>,
     /// The mark at the start of the loop's test, while it is being bound.
     test_start: Option<Mark>,
     /// For PEP 765: The depth of finally-blocks that this loop was created in
@@ -1585,9 +1865,54 @@ struct Loop {
     /// head, set when the loop is torn down. The loop-head phi of any other name joins only its
     /// entering entry, so a `break` that does not write such a name leaves with that entry.
     back_edge_writes: SmallSet<NameId>,
+    /// The value, which solves to `Never`, that the names the path entering the loop left unset
+    /// enter the loop with, if there are any.
+    unset: Option<Idx<Key>>,
+    /// The names that the loop may set, which enter it with an entry that only a declaration made
+    /// (see `Scope::is_only_declared`).
+    declared_entering: SmallSet<NameId>,
+    /// The first raise point recorded in the loop, whose head values are keyed when the loop is
+    /// torn down.
+    first_raise_point: u32,
+    /// The value at the head of each name that the path entering the loop left unset, where the
+    /// back edges determine it, set when the loop is torn down (see
+    /// `BindingsBuilder::head_values`).
+    head_values: SmallMap<NameId, Option<FlowIdx>>,
+    /// What testing the loop's condition again, or fetching its next item, may raise on a path
+    /// back to its head.
+    retest: Retest,
+    /// The number of the scope's `raise_regions` open when the loop started. The retest runs at
+    /// the loop's head, outside any `try` statement in the loop.
+    raise_regions_depth: usize,
+    /// The number of the scope's `with` bodies open when the loop started. A `break` or a
+    /// `continue` leaves the ones opened since.
+    with_depth: usize,
+}
+
+/// What testing a loop's condition again, or fetching its next item, may raise on a path back to
+/// its head (see `Scopes::record_retest`).
+#[derive(Clone, Debug)]
+pub(crate) struct Retest {
+    /// Whether an operation of the test or the fetch may raise, or testing the truth of the
+    /// condition may.
+    pub(crate) may_raise: bool,
+    /// The names the condition reads, which raise when they are unset on the path.
+    pub(crate) names: Vec<Name>,
 }
 
 impl Loop {
+    /// The position in `head_entries` of the entry of the name `id`, if the loop's head has one.
+    /// `setup_loop` sorts the entries by id once it has made them all.
+    fn head_entry_index(&self, id: NameId) -> Option<usize> {
+        debug_assert!(
+            self.head_entries.is_sorted_by_key(|(head_id, _)| *head_id),
+            "a loop's head entries are sorted by id"
+        );
+        self.head_entries
+            .binary_search_by_key(&id, |(head_id, _)| *head_id)
+            .ok()
+    }
+
     /// A name's entry in the flow entering the loop, as the loop's merges see it: the loop-head
     /// phi of a narrowed name starts from its narrow. This applies to every narrowed entry by
     /// design, including names that get no loop-head phi.
@@ -1602,15 +1927,29 @@ impl Loop {
 
     /// A name's entry at the loop's head, given its entry entering the loop: `value`, which is the
     /// loop-head phi, unless the name is a header target or an import no write in the loop
-    /// changes.
+    /// changes. A name that the loop deletes may be unset at the head as the loop's back edges
+    /// reach it, as well as when the flow entering the loop has not set it.
     fn head_entry(&self, info: FlowInfo, name: &Name, stat: &Static, value: FlowIdx) -> FlowInfo {
         let mut info = Self::entering(info);
         if self.header_targets.contains(name) || is_stable_import(&info, name, stat, self.range) {
             return info;
         }
+        // Where the loop's back edges reach the head, a name the loop deletes is unset on the paths
+        // that deleted it, besides any on which it was unset when the loop started.
+        let unset_nodes = match (self.deleted.get(name), info.initialized()) {
+            (Some((node, _)), InitializationStatus::Initialized) => Some(vec![*node]),
+            (Some((node, _)), InitializationStatus::Deferred(mut nodes)) => {
+                nodes.push(*node);
+                Some(nodes)
+            }
+            _ => None,
+        };
         match &mut info.value {
             Some(v) => {
                 v.idx = value;
+                if let Some(unset_nodes) = unset_nodes {
+                    v.style = FlowStyle::MaybeInitialized(unset_nodes);
+                }
                 // A narrow from before the loop holds only on the first iteration; the phi
                 // joins it, as the value entering the loop, with what the back edges carry.
                 info.narrow = None;
@@ -1640,7 +1979,7 @@ fn is_stable_import(info: &FlowInfo, name: &Name, stat: &Static, range: TextRang
             FlowStyle::Import(..) | FlowStyle::ImportAs(_) | FlowStyle::MergeableImport(_)
         ) && stat.0.get(name).is_none_or(|decl| {
             let eligible = match decl.style {
-                StaticStyle::SingleDef(_) | StaticStyle::ImplicitBuiltinImport(_) => true,
+                StaticStyle::SingleDef(_) | StaticStyle::ImplicitImport(_) => true,
                 // Wildcard symbols also have this static style, but their declaration
                 // ranges can collapse multiple imports. Only real module values qualify.
                 StaticStyle::MergeableImport => {
@@ -1681,12 +2020,359 @@ struct Fork {
 /// A flow that leaves a `try` statement with a `finally` body early.
 #[derive(Clone, Debug)]
 struct FinallyExit {
-    /// How many of the scope's `finally_exits` the flow stays inside.
-    stays_inside: usize,
-    /// Whether the flow leaves through a `raise`, which an `except` clause can catch.
-    is_raise: bool,
+    /// How the flow leaves.
+    jump: Jump,
     /// What the flow changed since the statement's mark.
     delta: Delta,
+}
+
+/// A `try` statement whose body, `else` clause or `except` clauses we're in, whose `except` and
+/// `finally` blocks see the states where those may raise, or a `with` statement whose body we're
+/// in (see `RaisePoint`).
+#[derive(Clone, Debug)]
+struct RaiseRegion {
+    /// The mark at the start of the statement's fork, and the facts of the path there.
+    mark: Mark,
+    facts: PathFacts,
+    /// The length of the undo log when the outermost open statement started.
+    start: usize,
+    /// The first raise point recorded in the statement.
+    first: u32,
+    /// The first raise point recorded after the statement's body, once the body is bound.
+    body_end: Option<u32>,
+    has_finally: bool,
+    /// Whether an `except` clause of the `try` statement handles every exception its body raises,
+    /// so the statements outside see none of them.
+    catches_all: bool,
+    /// Whether this is a `with` statement, rather than a `try` statement: the code after the
+    /// statement sees the states where it may raise, if a context manager suppresses the
+    /// exception.
+    with_body: bool,
+    /// For the region of a later context manager of a `with` statement, which starts once that
+    /// manager is entered, the entries of the names the statement wrote since `mark` before then,
+    /// such as the targets of the earlier managers: every point of the region has them unless its
+    /// path wrote them again. Empty for any other region.
+    prefix: Vec<(NameId, Option<FlowInfo>)>,
+}
+
+/// The state the `except` clauses of a `try` statement start from (see
+/// `BindingsBuilder::join_raise_points_for_handlers`): the join of the states where the body may
+/// raise, as a delta from the start of the fork. `None` if nothing in the body may raise, so the
+/// clauses run only on an asynchronous exception: they are dead for types, from the start of the
+/// statement, but not reported as unreachable.
+pub(crate) struct HandlerStart(Option<Delta>);
+
+/// The values of the names where a `try` statement with a `finally` body may raise (see
+/// `Scopes::raise_values`).
+pub(crate) struct FinallyRaises(Option<RaiseValues>);
+
+/// Which raise points of the innermost statement with raise points a join sees.
+#[derive(Clone, Copy)]
+enum RaisesOf {
+    /// The `except` clauses of a `try` statement: the points of its body.
+    Handlers,
+    /// The `finally` body of a `try` statement: all of them but those of `raise` statements.
+    Finally,
+    /// The code after a `with` statement, for one of its regions, the innermost of those open,
+    /// which end at `own_end` (see `Scopes::exit_with_raise_regions`): the points whose innermost
+    /// region of the statement it is.
+    With { own_end: u32 },
+}
+
+/// The values of the names where the later context managers and the body of a `with` statement
+/// may raise, which the code after the statement sees if a manager suppresses the exception (see
+/// `BindingsBuilder::join_suppressed_raises`).
+pub(crate) struct SuppressedRaises(Option<RaiseValues>);
+
+/// The values of the names at the raise points of a `try` statement, each with whether a certain
+/// raise point has it (see `RaiseKind`), and their entries at the start of its fork.
+#[derive(Clone)]
+struct RaiseValues {
+    names: SmallMap<NameId, (Vec<(Option<FlowInfo>, bool)>, Option<FlowInfo>)>,
+    /// Names no point's path wrote, which only assumed points leave unset from the start, with
+    /// their entries there.
+    unwritten: Vec<(NameId, Option<FlowInfo>)>,
+    /// The facts at the start of the statement.
+    facts: PathFacts,
+}
+
+/// Which values the certain raise points of a `try` statement see, when some of its points are
+/// assumed (see `Scopes::raise_values`). A certain point sees, for each name, the value that the
+/// latest point on its path whose delta has the name gave it, at the point itself or before it, or
+/// the name's value at the start when no point on its path has it.
+///
+/// The names whose value from above a point some certain point at or below it sees are all names
+/// but those that every path from the point to such a certain point writes. One pass from the last
+/// point to the first finds those names for every point, from those of the points below it, so
+/// this costs time linear in the points and their deltas rather than in the points times the names.
+struct CertainSight {
+    /// The writes of assumed points, by position in the points and name, that a certain point below
+    /// them sees.
+    seen_writes: SmallSet<(usize, NameId)>,
+    /// The names whose value at the start no certain point sees, or `None` if no point is certain.
+    hidden_start: Option<SmallSet<NameId>>,
+}
+
+impl CertainSight {
+    /// `points` are in order, from the raise points `first` to `end`, and each point's parent is an
+    /// earlier one. A point whose parent is not in `points` starts a path, as one with no parent
+    /// does.
+    fn new(points: &[(u32, &RaisePoint, RaiseKind)], first: u32, end: u32) -> Self {
+        let mut positions = vec![None; (end - first) as usize];
+        for (position, (i, _, _)) in points.iter().enumerate() {
+            positions[(i - first) as usize] = Some(position);
+        }
+        // For each point, the names that every path from below it to a certain point writes, or
+        // `None` if no certain point is below it.
+        let mut hidden_below: Vec<Option<SmallSet<NameId>>> = vec![None; points.len()];
+        let mut hidden_start = None;
+        let mut seen_writes = SmallSet::new();
+        for (position, (_, point, kind)) in points.iter().enumerate().rev() {
+            let written = point.delta.iter().map(|(id, _)| *id);
+            // The names that every path from the point to a certain point writes, or `None` if no
+            // certain point is at or below it.
+            let hidden = if kind.is_certain() {
+                Some(written.collect())
+            } else {
+                hidden_below[position].take().map(|mut hidden| {
+                    for id in written {
+                        if !hidden.contains(&id) {
+                            seen_writes.insert((position, id));
+                        }
+                        hidden.insert(id);
+                    }
+                    hidden
+                })
+            };
+            let Some(hidden) = hidden else {
+                continue;
+            };
+            let above = match point
+                .parent
+                .filter(|parent| *parent >= first)
+                .and_then(|parent| positions[(parent - first) as usize])
+            {
+                Some(parent) => &mut hidden_below[parent],
+                None => &mut hidden_start,
+            };
+            *above = Some(match above.take() {
+                None => hidden,
+                Some(other) => Self::intersect(other, hidden),
+            });
+        }
+        Self {
+            seen_writes,
+            hidden_start,
+        }
+    }
+
+    fn intersect(a: SmallSet<NameId>, b: SmallSet<NameId>) -> SmallSet<NameId> {
+        let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+        small.into_iter().filter(|id| large.contains(id)).collect()
+    }
+
+    /// Whether a certain point at or below the assumed point at `position` sees the value it gives
+    /// `id`, which its delta has.
+    fn sees_write(&self, position: usize, id: NameId) -> bool {
+        self.seen_writes.contains(&(position, id))
+    }
+
+    /// Whether a certain point sees the value of `id` at the start.
+    fn sees_start(&self, id: NameId) -> bool {
+        self.hidden_start
+            .as_ref()
+            .is_some_and(|hidden| !hidden.contains(&id))
+    }
+}
+
+/// The distinct entries of a name at the raise points of a `try` statement, each with whether a
+/// certain raise point has it (see `RaiseValues`). Past `KEYED_PAST` of them, the first entry with
+/// each value and narrow is kept by those keys as well, so that adding one takes constant time
+/// however many the name has, as when a body assigns the name before each of many raise points.
+#[derive(Default)]
+struct PointValues {
+    infos: Vec<(Option<FlowInfo>, bool)>,
+    by_keys: SmallMap<Option<(Option<FlowIdx>, Option<FlowIdx>)>, usize>,
+}
+
+/// The number of entries up to which finding one among them all costs less than keeping them by
+/// their keys.
+const KEYED_PAST: usize = 8;
+
+impl PointValues {
+    fn keys(info: &Option<FlowInfo>) -> Option<(Option<FlowIdx>, Option<FlowIdx>)> {
+        info.as_ref().map(|info| {
+            (
+                info.value.as_ref().map(|value| value.idx),
+                info.narrow.as_ref().map(|narrow| narrow.idx),
+            )
+        })
+    }
+
+    fn add(&mut self, info: &Option<FlowInfo>, certain: bool) {
+        let found = if self.by_keys.is_empty() {
+            self.infos.iter().position(|(seen, _)| seen == info)
+        } else {
+            match self.by_keys.get(&Self::keys(info)) {
+                Some(&first) if self.infos[first].0 == *info => Some(first),
+                // Entries with the same value and narrow but another style are rare.
+                Some(_) => self.infos.iter().position(|(seen, _)| seen == info),
+                None => None,
+            }
+        };
+        if let Some(i) = found {
+            self.infos[i].1 |= certain;
+            return;
+        }
+        self.infos.push((info.clone(), certain));
+        if !self.by_keys.is_empty() {
+            self.by_keys
+                .entry(Self::keys(info))
+                .or_insert(self.infos.len() - 1);
+        } else if self.infos.len() > KEYED_PAST {
+            for (i, (seen, _)) in self.infos.iter().enumerate() {
+                self.by_keys.entry(Self::keys(seen)).or_insert(i);
+            }
+        }
+    }
+}
+
+impl RaiseValues {
+    /// The value `info` gives a name on the paths that set it, if some path does.
+    fn set_part(info: &Option<FlowInfo>) -> Option<Option<FlowInfo>> {
+        let info = info.as_ref()?;
+        if info
+            .value
+            .as_ref()
+            .is_none_or(|value| matches!(value.style, FlowStyle::Uninitialized))
+        {
+            return None;
+        }
+        let mut info = info.clone();
+        info.assume_initialized();
+        Some(Some(info))
+    }
+
+    /// The paths, from the start of the statement's fork, that stand for the values: in the
+    /// `k`-th, each name takes its `k`-th value, or its last if it has fewer. The paths that a
+    /// value leaves a name unset on, only at assumed raise points, are left out when the name is
+    /// set at every certain raise point and on every path of `others`, which go from the same
+    /// mark, and at least one of those exists.
+    ///
+    /// This is deliberately optimistic: a path that exists only because an assumed point raised
+    /// leaves a name unset only where something other than the statement not having bound it yet
+    /// does, an earlier `del` or partial binding (see `Scopes::raise_values`). Keeping the unset of
+    /// a name the statement has not bound yet needs an attribute read to raise, which is rare, and
+    /// reports `finally` bodies that restore a value read from an attribute or a global as
+    /// possibly uninitialized: 12 in the standard library, 3 in 13 packages and 4 in mypy_primer.
+    /// In a loop, the entry the loop's head gives a name that is unset or only declared entering
+    /// the loop counts as not bound yet even when the loop's body deletes the name, so that a back
+    /// edge may carry the unset a `del` leaves: no loop in the standard library, the 13 packages,
+    /// mypy_primer or Instagram deletes a name that a `try` statement in it binds and its `finally`
+    /// body or handlers read, where nothing binds the name before the loop.
+    fn into_paths(self, others: &[&Delta]) -> RaisePaths {
+        let is_set = |info: &Option<FlowInfo>| info.as_ref().is_some_and(FlowInfo::is_settled);
+        // For each name that the paths of `others` write, how many of them write it and how many
+        // set it, and its entry on the first of them.
+        let mut on_others: SmallMap<NameId, (usize, usize)> = SmallMap::new();
+        for delta in others {
+            for (id, info) in &delta.entries {
+                let (written, set) = on_others.entry(*id).or_default();
+                *written += 1;
+                *set += usize::from(is_set(info));
+            }
+        }
+        let on_first: SmallMap<NameId, &Option<FlowInfo>> = others
+            .first()
+            .map(|delta| delta.entries.iter().map(|(id, info)| (*id, info)).collect())
+            .unwrap_or_default();
+        let mut names: Vec<(NameId, Vec<Option<FlowInfo>>)> = self
+            .names
+            .into_iter()
+            .map(|(id, (infos, start))| {
+                // A path of `others` that does not write the name has its start's entry.
+                let (written, set) = on_others.get(&id).copied().unwrap_or_default();
+                let set_on_others = set == written && (written == others.len() || is_set(&start));
+                let settle = (!others.is_empty() || infos.iter().any(|(_, certain)| *certain))
+                    && set_on_others
+                    && infos
+                        .iter()
+                        .filter(|(_, certain)| *certain)
+                        .all(|(info, _)| is_set(info));
+                let mut kept: Vec<Option<FlowInfo>> = infos
+                    .iter()
+                    .filter_map(|(info, certain)| {
+                        if *certain || !settle || is_set(info) {
+                            Some(info.clone())
+                        } else {
+                            Self::set_part(info)
+                        }
+                    })
+                    .collect();
+                if kept.is_empty() {
+                    // Every value was left out, so the paths take one the others have.
+                    kept.push(on_first.get(&id).map_or(&start, |info| *info).clone());
+                }
+                (id, kept)
+            })
+            .collect();
+        // A name no point's path wrote has its start's value at every point, which the paths
+        // keep by leaving it out; when the paths into the join all set it, they take the start's
+        // value on the paths that set it, or its value on one of them if none does.
+        for (id, start) in self.unwritten {
+            if let Some(info) = on_first.get(&id)
+                && on_others
+                    .get(&id)
+                    .is_some_and(|(_, set)| *set == others.len())
+            {
+                names.push((id, vec![Self::set_part(&start).unwrap_or((*info).clone())]));
+            }
+        }
+        RaisePaths {
+            names,
+            facts: self.facts,
+        }
+    }
+}
+
+/// The states where a statement may raise, which all have the facts `facts`: each name takes each
+/// of its values on one of them.
+#[derive(Clone)]
+struct RaisePaths {
+    names: Vec<(NameId, Vec<Option<FlowInfo>>)>,
+    facts: PathFacts,
+}
+
+impl RaisePaths {
+    /// The states as one path of a merge, which joins every value of each name. Since the states
+    /// share their facts, it joins them as it would join a path for each of them, without making
+    /// a delta of every name for each.
+    fn into_merge_path(self) -> MergePath {
+        let mut more = SmallMap::new();
+        let entries = self
+            .names
+            .into_iter()
+            .map(|(id, infos)| {
+                let mut infos = infos.into_iter();
+                let first = infos
+                    .next()
+                    .expect("a name at the raise points has a value there");
+                let rest: Vec<Option<FlowInfo>> = infos.collect();
+                if !rest.is_empty() {
+                    more.insert(id, rest);
+                }
+                (id, first)
+            })
+            .collect();
+        MergePath {
+            delta: Delta {
+                entries,
+                facts: self.facts,
+            },
+            unwritten: Unwritten::AtMark,
+            more,
+        }
+    }
 }
 
 /// A `try` statement with a `finally` body whose body, `else` clause or `except` clauses we're
@@ -1697,13 +2383,28 @@ struct FinallyExits {
     mark: Mark,
     /// How many loops were open at the start of the statement.
     loops_depth: usize,
-    /// How many `try` bodies with `except` clauses we were in when we entered the statement. A
-    /// `raise` inside more of them than that is caught before it reaches the `finally` body.
-    catching_depth: usize,
-    /// How many `with` bodies we were in when we entered the statement. A `raise` inside more
-    /// of them than that may be suppressed by a context manager, so it does not count.
+    /// How many `with` bodies were open at the start of the statement. A flow that leaves the
+    /// ones opened since exits their context managers before the `finally` body runs.
     with_depth: usize,
     exits: Vec<FinallyExit>,
+}
+
+/// Forget the facts of a path that depend on `name`, which the path deletes.
+fn forget_facts_about_deleted(facts: &mut PathFacts, name: &Name) {
+    facts.excluded_none_pairs.invalidate(name);
+    facts
+        .guarded_initializations
+        .retain(|fact| fact.name != *name && (fact.active || fact.guard != *name));
+}
+
+/// How many flows had left the innermost loop and the innermost `try` statement with a `finally`
+/// body, and how many raise points were recorded, when an `except ... as name` clause started,
+/// so that its end can delete the name in the flows that left the clause (see
+/// `Scopes::delete_handler_name`).
+pub(crate) struct HandlerExitsStart {
+    loop_exits: usize,
+    finally_exits: usize,
+    raise_points: u32,
 }
 
 /// The flows at the start of a `finally` body whose `try` statement has flows that left it
@@ -1720,6 +2421,11 @@ pub(crate) struct FinallyStart {
     normal: Delta,
     /// The flows that left the statement early.
     exits: Vec<FinallyExit>,
+    /// The states, from `mark`, in which the body also runs because the statement raised, which
+    /// it then raises again from its end: those of its `raise` statements, and those where it may
+    /// raise.
+    raised: Vec<Delta>,
+    raise_points: Option<RaisePaths>,
 }
 
 /// What a `finally` body assigns, which decides what the code after its `try` statement takes
@@ -1747,7 +2453,6 @@ struct ScopeView<'a> {
     lookup_depth: usize,
     scope: &'a Scope,
     flow_barrier: FlowBarrier,
-    static_barrier: bool,
 }
 
 /// The scopes a name lookup should consider, innermost first, each paired with
@@ -1762,7 +2467,6 @@ struct ScopeView<'a> {
 struct ScopeViews<I> {
     scopes: I,
     flow_barrier: FlowBarrier,
-    static_barrier: bool,
     /// Whether the scope the lookup starts from is one of the two kinds that
     /// can see an enclosing class body.
     from_annotation_like_scope: bool,
@@ -1785,18 +2489,43 @@ impl<'a, I: Iterator<Item = (usize, &'a Scope)>> Iterator for ScopeViews<I> {
                 lookup_depth,
                 scope,
                 flow_barrier: self.flow_barrier,
-                static_barrier: self.static_barrier,
             };
-            // The barriers describe what lies between the *next* scope and the
-            // current one, so they are advanced after the view is built.
+            // The barrier describes what lies between the *next* scope and the
+            // current one, so it is advanced after the view is built.
             self.flow_barrier = max(self.flow_barrier, scope.flow_barrier);
-            // Static type information is hidden by an intervening class
-            // annotation scope.
-            self.static_barrier |=
-                matches!(scope.kind, ScopeKind::Annotation { class_scope: true });
             return Some(view);
         }
     }
+}
+
+/// Collect names exposed to writes by global or nonlocal declarations, including nested scopes.
+fn captured_writes(body: &[Stmt]) -> SmallSet<Name> {
+    struct CapturedWrites(SmallSet<Name>);
+    impl<'a> Visitor<'a> for CapturedWrites {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                Stmt::Global(x) => self.0.extend(x.names.iter().map(|name| name.id.clone())),
+                Stmt::Nonlocal(x) => self.0.extend(x.names.iter().map(|name| name.id.clone())),
+                _ => walk_stmt(self, stmt),
+            }
+        }
+        fn visit_expr(&mut self, _: &'a Expr) {}
+    }
+    let mut visitor = CapturedWrites(SmallSet::new());
+    visitor.visit_body(body);
+    visitor.0
+}
+
+/// An active `with` body.
+#[derive(Clone, Debug)]
+struct WithBlock {
+    /// Whether the body has encountered a live statement that may raise.
+    may_raise: bool,
+    /// The number of the scope's `raise_regions` open when the statement's first manager was
+    /// entered, before the statement's own regions.
+    raise_regions_depth: usize,
+    /// The number of the statement's managers, each with a region.
+    managers: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -1841,9 +2570,8 @@ pub(crate) struct Scope {
     try_depth: usize,
     /// The first source position where relations cannot feed future cleanup or eager scopes.
     relations_start: TextSize,
-    /// Stack of active `with` bodies, recording whether each has encountered a live
-    /// statement that may raise. Resets in new function scopes.
-    with_may_raise: Vec<bool>,
+    /// Stack of active `with` bodies. Resets in new function scopes.
+    with_blocks: Vec<WithBlock>,
     /// Stack of active `try` bodies, recording the names bound by each one's `except`
     /// clauses. Resets in a new scope.
     try_fallbacks: Vec<SmallSet<Name>>,
@@ -1851,10 +2579,16 @@ pub(crate) struct Scope {
     /// `except` clauses we're in. Each one records the flows that leave it early, which its
     /// `finally` body also runs on. Resets in a new scope.
     finally_exits: Vec<FinallyExits>,
+    /// The `try` statements we're in whose blocks see the states where they may raise, innermost
+    /// last. Resets in a new scope.
+    raise_regions: Vec<RaiseRegion>,
     /// Names that are read but not locally defined in this scope — implicit captures
     /// from enclosing scopes. Populated during `init_current_static` from the
     /// `Definitions` phase. Used to seed flow entries for captured variables.
     implicit_captures: SmallSet<Name>,
+    /// Names exposed to writes through `global` or `nonlocal` declarations in this body.
+    /// This includes nested scopes, even when their definitions occur after a guard.
+    captured_writes: SmallSet<Name>,
     /// Module definitions whose names overlap fallback builtins. These start in flow as implicit
     /// builtin imports, matching eager builtin injection without changing their static style.
     shadowed_implicit_builtins: SmallMap<Name, ModuleName>,
@@ -1866,9 +2600,59 @@ pub(crate) struct Scope {
     final_string_values: SmallMap<Name, String>,
     /// Names removed by a `del NAME` statement in this scope.
     deleted_names: SmallSet<Name>,
+    /// For a function, its locals that only the `if` suites the configuration rules out bind
+    /// and no nested function declares `nonlocal` (see `Static::stmts`), which never have a value,
+    /// if it has any.
+    unbound_locals: Option<Box<SmallSet<Name>>>,
+    /// The values of the declarations of names that nothing has bound yet: annotations such as
+    /// `x: int` (see `Scopes::is_not_bound_yet`), and `nonlocal` or `global` captures of names
+    /// that have no value in the enclosing scope.
+    declarations: SmallSet<Idx<Key>>,
 }
 
 impl Scope {
+    /// How initialized a read finds `name`, which this scope owns as `static_info` and has no
+    /// value of on the read's path, when the read is in this scope or across `flow_barrier`.
+    ///
+    /// A local that nothing reachable binds has no value, even for a nested scope that reads it
+    /// later, and nor does a `nonlocal` capture of one. Otherwise, a read across a barrier, from a
+    /// function or a class body in one, is deferred: it is taken to run after the module has been
+    /// initialized, so it finds the names that the module binds, and likewise after some body that
+    /// binds a `NestedGlobal` has run, which Pyrefly cannot know. A class-scope entry is only found
+    /// by a postponed read, which runs after the class body. A read that is not deferred finds the
+    /// name unset, as no path has bound it yet.
+    fn static_initialization(
+        &self,
+        name: Hashed<&Name>,
+        static_info: &StaticInfo,
+        flow_barrier: FlowBarrier,
+    ) -> InitializationStatus {
+        if self
+            .unbound_locals
+            .as_ref()
+            .is_some_and(|locals| locals.contains_hashed(name))
+            || matches!(
+                static_info.style,
+                StaticStyle::MutableCapture(MutableCapture {
+                    kind: MutableCaptureKind::Nonlocal,
+                    target_never_bound: true,
+                    ..
+                })
+            )
+        {
+            InitializationStatus::Uninitialized
+        } else if static_info.implicit_import_module().is_some()
+            || matches!(self.kind, ScopeKind::Class(_))
+            || flow_barrier > FlowBarrier::AllowFlowChecked
+        {
+            InitializationStatus::Initialized
+        } else if matches!(static_info.style, StaticStyle::NestedGlobal { .. }) {
+            InitializationStatus::PossiblyUninitialized
+        } else {
+            InitializationStatus::Uninitialized
+        }
+    }
+
     fn new(range: TextRange, flow_barrier: FlowBarrier, kind: ScopeKind) -> Self {
         Self {
             range,
@@ -1884,15 +2668,38 @@ impl Scope {
             finally_depth: 0,
             try_depth: 0,
             relations_start: TextSize::new(0),
-            with_may_raise: Vec::new(),
+            with_blocks: Vec::new(),
             try_fallbacks: Vec::new(),
             finally_exits: Vec::new(),
+            raise_regions: Vec::new(),
             implicit_captures: SmallSet::new(),
+            captured_writes: SmallSet::new(),
             shadowed_implicit_builtins: SmallMap::new(),
             final_names: SmallSet::new(),
             final_string_values: SmallMap::new(),
             deleted_names: SmallSet::new(),
+            unbound_locals: None,
+            declarations: SmallSet::new(),
         }
+    }
+
+    /// Whether only a declaration such as `x: int`, which annotates the name `id` without binding
+    /// it, made its entry `info`: the entry of a declaration of the name while nothing had bound it
+    /// yet, or, unchanged, the entry at the head of an open loop that the name entered with one. A
+    /// `del` of the name keeps its value, so the entry of a name the scope has deleted is not only
+    /// declared.
+    fn is_only_declared(&self, id: NameId, info: &FlowInfo) -> bool {
+        if self.deleted_names.contains(self.flow.name(id)) {
+            return false;
+        }
+        info.value.as_ref().is_some_and(
+            |value| matches!(value.idx, FlowIdx::Key(idx) if self.declarations.contains(&idx)),
+        ) || self.loops.iter().any(|open| {
+            open.declared_entering.contains(&id)
+                && open
+                    .head_entry_index(id)
+                    .is_some_and(|i| info.is_unchanged_from(&open.head_entries[i].1))
+        })
     }
 
     /// What the current path changed since `mark`, an open mark taken while `loops_depth` loops
@@ -1919,26 +2726,18 @@ impl Scope {
             .collect()
     }
 
-    /// Record that the current path leaves the `try` statements in `finally_exits` other than
-    /// the outermost `stays_inside` ones, so that the `finally` body of the innermost one runs
-    /// on it. That body records the path again for the next statement when it finishes. A
-    /// `raise` inside a `try` body with `except` clauses or a `with` body, within the innermost
-    /// statement, is not recorded: control goes to the `except` clauses, or the context manager
-    /// may suppress it.
-    fn record_finally_exit(&mut self, stays_inside: usize, is_raise: bool) {
-        let depth = self.finally_exits.len();
-        let catching_depth = self.try_fallbacks.len();
-        let with_depth = self.with_may_raise.len();
-        let Some(innermost) = self.finally_exits.last() else {
-            return;
-        };
+    /// Record that the current path leaves the innermost `try` statement in `finally_exits`
+    /// through `jump`, so that its `finally` body runs on it. That body continues the path when
+    /// it finishes (see `Scopes::unwind`). A `raise` is recorded even inside a `try` body with
+    /// `except` clauses or a `with` body within the statement: the clauses may not catch it, and
+    /// the context manager may not suppress it.
+    fn record_finally_exit(&mut self, jump: Jump) {
+        let innermost = self
+            .finally_exits
+            .last()
+            .expect("a `finally` body runs on the path");
         let facts = &self.flow.facts;
-        if stays_inside >= depth
-            || facts.has_terminated
-            || facts.is_definitely_unreachable
-            || is_raise
-                && (catching_depth > innermost.catching_depth || with_depth > innermost.with_depth)
-        {
+        if facts.has_terminated || facts.is_definitely_unreachable {
             return;
         }
         let delta = Delta {
@@ -1949,19 +2748,11 @@ impl Scope {
             .last_mut()
             .expect("the innermost statement is still open")
             .exits
-            .push(FinallyExit {
-                stays_inside,
-                is_raise,
-                delta,
-            });
+            .push(FinallyExit { jump, delta });
     }
 
-    pub(crate) fn annotation(range: TextRange, class_scope: bool) -> Self {
-        Self::new(
-            range,
-            FlowBarrier::AllowFlowChecked,
-            ScopeKind::Annotation { class_scope },
-        )
+    pub(crate) fn annotation(range: TextRange) -> Self {
+        Self::new(range, FlowBarrier::AllowFlowChecked, ScopeKind::Annotation)
     }
 
     pub(crate) fn type_alias(range: TextRange) -> Self {
@@ -2295,6 +3086,9 @@ pub(crate) struct Scopes {
     loop_heads: Vec<LoopHead>,
     /// The head of the loop being torn down, for the merge at its head.
     closing_loop_head: Option<LoopHeadId>,
+    /// The values that the merge at the head of the loop being closed gave the flow after the
+    /// loop in place of a head phi (see `BindingsBuilder::merge_names`).
+    head_phi_values: SmallMap<Idx<Key>, FlowIdx>,
     /// The module's labels so far, by `LabelId` (see `BindingsBuilder::new_label`); they move to
     /// the bindings when binding ends.
     labels: Vec<Label>,
@@ -2302,6 +3096,12 @@ pub(crate) struct Scopes {
     /// The module's lists of writes that phis join as reassignments so far, by `WrittenFacetsId`;
     /// they move to the bindings when binding ends.
     written_facets: Vec<Box<[Idx<Key>]>>,
+    /// In the module beneath a partial shape-stub file, the names that the file also defines, with
+    /// the bindings of the file's definitions, which reads of the names from module scope see.
+    overlay_imports: SmallMap<Name, Idx<Key>>,
+    /// The number of `try` statements with raise points open in any scope, so that code outside
+    /// them skips looking for one.
+    open_raise_regions: usize,
 }
 
 impl Scopes {
@@ -2317,10 +3117,24 @@ impl Scopes {
             unset_nodes: UnsetNodes::default(),
             loop_heads: Vec::new(),
             closing_loop_head: None,
+            head_phi_values: SmallMap::new(),
             labels: Vec::new(),
             facet_writes: FacetWrites::default(),
             written_facets: Vec::new(),
+            overlay_imports: SmallMap::new(),
+            open_raise_regions: 0,
         }
+    }
+
+    /// Make reads of `name` from module scope see `idx`, the partial shape-stub file's definition
+    /// of `name`, rather than this module's.
+    pub(crate) fn add_overlay_import(&mut self, name: Name, idx: Idx<Key>) {
+        self.overlay_imports.insert(name, idx);
+    }
+
+    /// Whether the partial shape-stub file above this module defines `name`.
+    pub(crate) fn has_overlay_import(&self, name: &Name) -> bool {
+        self.overlay_imports.contains_key(name)
     }
 
     /// The module's labels, for the bindings.
@@ -2515,7 +3329,7 @@ impl Scopes {
         self.in_class_body()
             && self.current().forks.is_empty()
             && self.current().loops.is_empty()
-            && self.current().with_may_raise.is_empty()
+            && self.current().with_blocks.is_empty()
             && self.current().finally_depth == 0
     }
 
@@ -2525,7 +3339,7 @@ impl Scopes {
         for scope in self.iter_rev() {
             match &scope.kind {
                 ScopeKind::Class(class) => return class.classmethod_receivers.as_deref(),
-                ScopeKind::Annotation { .. } | ScopeKind::TypeAlias => {}
+                ScopeKind::Annotation | ScopeKind::TypeAlias => {}
                 _ => return None,
             }
         }
@@ -2538,7 +3352,7 @@ impl Scopes {
         for scope in self.iter_rev_mut() {
             match &mut scope.kind {
                 ScopeKind::Class(class) => return Some(&mut class.classmethod_receivers),
-                ScopeKind::Annotation { .. } | ScopeKind::TypeAlias => {}
+                ScopeKind::Annotation | ScopeKind::TypeAlias => {}
                 _ => return None,
             }
         }
@@ -2631,40 +3445,35 @@ impl Scopes {
         self.current().stat.0.contains_key(name)
     }
 
-    pub(crate) fn is_implicit_builtin_name(&self, name: &Name) -> bool {
-        // Implicit builtins are only ever materialized into the module (outermost) scope, so
-        // fast-reject any name that isn't one there before walking the scope stack. This is the
-        // common case (most merged names are ordinary locals).
-        if self
-            .scopes
-            .first()
-            .scope
-            .stat
-            .0
-            .get(name)
-            .is_none_or(|info| info.implicit_builtin_module().is_none())
-        {
-            return false;
-        }
-        // The module scope has it as an implicit builtin, but a nearer non-module scope may shadow
-        // it with a real local (whose assignment puts the name in that scope's static); then it is
-        // not an implicit builtin here.
-        !self.iter_rev().any(|scope| {
-            !matches!(scope.kind, ScopeKind::Module) && scope.stat.0.contains_key(name)
-        })
-    }
-
     /// Enter a with block.
-    pub(crate) fn enter_with(&mut self) {
-        self.current_mut().with_may_raise.push(false);
+    pub(crate) fn enter_with(&mut self, managers: usize) {
+        let scope = self.current_mut();
+        let raise_regions_depth = scope.raise_regions.len() - managers;
+        debug_assert!(
+            scope.raise_regions[raise_regions_depth..]
+                .iter()
+                .all(|region| region.with_body),
+            "a `with` body starts inside its statement's regions"
+        );
+        scope.with_blocks.push(WithBlock {
+            may_raise: false,
+            raise_regions_depth,
+            managers,
+        });
     }
 
-    /// Exit a with block and return whether an operation in its body may have raised.
+    /// Exit a with block, whose managers' exits run once its body is done, innermost first, and
+    /// return whether an operation in its body may have raised. The managers before one may
+    /// suppress what its exit raises, so the exits raise in all of the statement's regions but
+    /// the last, which is its last manager's.
     pub(crate) fn exit_with(&mut self) -> bool {
-        self.current_mut()
-            .with_may_raise
+        let block = self
+            .current_mut()
+            .with_blocks
             .pop()
-            .expect("exit_with must match an active with body")
+            .expect("exit_with must match an active with body");
+        self.raise_point_after_jump(Op::WithExit, block.raise_regions_depth + block.managers - 1);
+        block.may_raise
     }
 
     /// Record a live statement that may raise in every active `with` body. An exception
@@ -2673,7 +3482,9 @@ impl Scopes {
         if self.current().flow.facts.has_terminated {
             return;
         }
-        self.current_mut().with_may_raise.fill(true);
+        for block in &mut self.current_mut().with_blocks {
+            block.may_raise = true;
+        }
     }
 
     /// Enter a finally block (PEP 765).
@@ -2699,23 +3510,546 @@ impl Scopes {
     /// Enter the body of a `try` statement with a `finally` body.
     pub(crate) fn enter_try_with_finally(&mut self) {
         let scope = self.current_mut();
-        let catching_depth = scope.try_fallbacks.len();
-        let with_depth = scope.with_may_raise.len();
         let loops_depth = scope.loops.len();
+        let with_depth = scope.with_blocks.len();
         let mark = scope.flow.mark();
         scope.finally_exits.push(FinallyExits {
             mark,
             loops_depth,
-            catching_depth,
             with_depth,
             exits: Vec::new(),
         });
     }
 
-    /// Record that the current flow leaves every `try` statement it is in, through a `return`
-    /// or, if `is_raise`, an exception.
+    /// Record that the current flow leaves every `try` statement and `with` body it is in,
+    /// through a `return` or, if `is_raise`, an exception.
     pub(crate) fn record_try_exit(&mut self, is_raise: bool) {
-        self.current_mut().record_finally_exit(0, is_raise);
+        self.unwind(if is_raise { Jump::Raise } else { Jump::Return });
+    }
+
+    /// Record what a flow that leaves through `jump` passes on its way out, innermost first, up
+    /// to the next `finally` body that runs on it: the exits of the context managers of the
+    /// `with` bodies it leaves, then that `finally` body, which continues the flow from its end
+    /// (see `BindingsBuilder::finish_finally`). Past the last `finally` body before its target, a
+    /// `break` or a `continue` reaches its loop, and a `continue` tests the loop's condition again
+    /// or fetches its next item.
+    fn unwind(&mut self, jump: Jump) {
+        let scope = self.current();
+        let (finally_depth, with_depth) = match jump {
+            Jump::Return | Jump::Raise => (0, 0),
+            Jump::Loop(_) => {
+                let innermost = scope
+                    .loops
+                    .last()
+                    .expect("a `break` or a `continue` leaves an open loop");
+                (innermost.finally_exits_depth, innermost.with_depth)
+            }
+        };
+        // The context managers inside the statement of the next `finally` body exit before it
+        // runs.
+        let next_finally = scope
+            .finally_exits
+            .get(finally_depth..)
+            .and_then(|statements| statements.last())
+            .map(|statement| statement.with_depth);
+        self.record_with_exits(next_finally.unwrap_or(with_depth));
+        if next_finally.is_some() {
+            self.current_mut().record_finally_exit(jump);
+        } else if let Jump::Loop(exit) = jump {
+            let scope = self.current_mut();
+            let innermost = scope
+                .loops
+                .last_mut()
+                .expect("a `break` or a `continue` leaves an open loop");
+            let delta = Delta {
+                entries: scope.flow.snapshot_since(innermost.mark),
+                facts: scope.flow.facts.clone(),
+            };
+            innermost.exits.push((exit, delta));
+            if matches!(exit, LoopExit::Continue) {
+                self.record_retest();
+            }
+        }
+    }
+
+    /// Start keeping the raise points of a `try` statement whose fork has just started.
+    pub(crate) fn enter_raise_region(&mut self, has_finally: bool, catches_all: bool) {
+        let scope = self.current_mut();
+        let fork = scope
+            .forks
+            .last()
+            .expect("the fork of the `try` statement is open");
+        let mark = fork.mark;
+        let facts = fork.base.clone();
+        let start = match scope.raise_regions.first() {
+            Some(outermost) => outermost.start,
+            None => scope.flow.start_raise_points(mark),
+        };
+        let first = scope.flow.raise_point_count();
+        self.open_raise_regions += 1;
+        let scope = self.current_mut();
+        scope.raise_regions.push(RaiseRegion {
+            mark,
+            facts,
+            start,
+            first,
+            body_end: None,
+            has_finally,
+            catches_all,
+            with_body: false,
+            prefix: Vec::new(),
+        });
+    }
+
+    /// Start keeping the raise points of a `with` statement at `entry`, where its first context
+    /// manager is entered: the later managers and the body run inside it, and the code after the
+    /// statement runs after them if a manager suppresses the exception.
+    pub(crate) fn enter_with_raise_region(&mut self, entry: &Checkpoint) {
+        let scope = self.current_mut();
+        let mark = entry.mark;
+        let facts = entry.facts.clone();
+        let start = match scope.raise_regions.first() {
+            Some(outermost) => outermost.start,
+            None => scope.flow.start_raise_points(mark),
+        };
+        let first = scope.flow.raise_point_count();
+        let prefix = scope.flow.snapshot_since(mark);
+        self.open_raise_regions += 1;
+        self.current_mut().raise_regions.push(RaiseRegion {
+            mark,
+            facts,
+            start,
+            first,
+            body_end: None,
+            has_finally: false,
+            catches_all: false,
+            with_body: true,
+            prefix,
+        });
+    }
+
+    /// Note that the body of the innermost `try` statement with raise points is bound: its
+    /// `except` clauses do not catch what its `else` and `except` clauses raise.
+    pub(crate) fn finish_raise_region_body(&mut self) {
+        let scope = self.current_mut();
+        let count = scope.flow.raise_point_count();
+        scope
+            .raise_regions
+            .last_mut()
+            .expect("`finish_raise_region_body` must match `enter_raise_region`")
+            .body_end = Some(count);
+    }
+
+    /// Stop keeping the raise points of the innermost `with` statement, whose body and exits are
+    /// bound. Each of its `managers` started a region once it was entered, which has the points of
+    /// assigning its target, of evaluating, entering and assigning the managers after it, of the
+    /// body and of the exits of the managers after it: the managers up to that one may suppress
+    /// them. A point belongs to the innermost of the statement's regions it reaches. Return their
+    /// values, the first manager's first.
+    pub(crate) fn exit_with_raise_regions(&mut self, managers: usize) -> Vec<SuppressedRaises> {
+        let own_end = self.current().raise_regions.len() as u32;
+        let mut raises: Vec<SuppressedRaises> = (0..managers)
+            .map(|_| {
+                let values = self.raise_values(RaisesOf::With { own_end });
+                self.exit_raise_region();
+                SuppressedRaises(values)
+            })
+            .collect();
+        raises.reverse();
+        raises
+    }
+
+    /// Stop keeping the raise points of the innermost statement with raise points.
+    pub(crate) fn exit_raise_region(&mut self) {
+        self.open_raise_regions -= 1;
+        let scope = self.current_mut();
+        scope
+            .raise_regions
+            .pop()
+            .expect("`exit_raise_region` must match `enter_raise_region`");
+        if scope.raise_regions.is_empty() {
+            scope.flow.clear_raise_points();
+        }
+    }
+
+    /// The values of the names at the raise points of the innermost statement with raise points
+    /// that `of` names. `None` if no raise point reaches them.
+    ///
+    /// A name has the value of each point whose delta has it. A point's delta has every name its
+    /// path wrote since the nearest earlier point of the statement, or since its start for the
+    /// first point on a path, a root. So a name keeps its value from the start at some point
+    /// exactly when some root's delta lacks it. Which of those values a certain point sees, when
+    /// some point is assumed, takes one pass over the points (see `CertainSight`), so the join is
+    /// linear in the points and their deltas.
+    fn raise_values(&self, of: RaisesOf) -> Option<RaiseValues> {
+        let scope = self.current();
+        let depth = (scope.raise_regions.len() - 1) as u32;
+        let region = scope
+            .raise_regions
+            .last()
+            .expect("`raise_values` must be called in a `try` statement with raise points");
+        let end = match of {
+            RaisesOf::Handlers => region
+                .body_end
+                .expect("the clauses start once the body is bound"),
+            RaisesOf::Finally | RaisesOf::With { .. } => scope.flow.raise_point_count(),
+        };
+        // The points that reach the clauses or body, with the kind they see each as. A `raise`
+        // statement ends its path, so no point descends from one that is left out.
+        let points: Vec<(u32, &RaisePoint, RaiseKind)> = scope
+            .flow
+            .raise_points(region.first, end)
+            .iter()
+            .zip(region.first..)
+            .filter(|(point, _)| {
+                point.reach.contains(&depth)
+                    && match of {
+                        RaisesOf::With { own_end } => point.reach.end.min(own_end) == depth + 1,
+                        RaisesOf::Handlers | RaisesOf::Finally => true,
+                    }
+            })
+            .filter_map(|(point, i)| {
+                let kind = match of {
+                    RaisesOf::Finally => point.kind.reaches_finally(),
+                    RaisesOf::Handlers | RaisesOf::With { .. } => Some(point.kind),
+                };
+                Some((i, point, kind?))
+            })
+            .collect();
+        if points.is_empty() {
+            return None;
+        }
+        let is_root = |point: &RaisePoint| point.parent.is_none_or(|parent| parent < region.first);
+        let roots = points.iter().filter(|(_, point, _)| is_root(point)).count();
+        let any_certain = points.iter().any(|(_, _, kind)| kind.is_certain());
+        let any_assumed = points.iter().any(|(_, _, kind)| !kind.is_certain());
+        // A name that an earlier `del` or partial binding may have left unset is unset at a point
+        // whether or not the point raises, so even an assumed point keeps it unset, as a certain
+        // one does. A name with no entry, one whose entry only a declaration made, or one whose
+        // entry a loop's head has only because the path entering the loop left it unset, is unset
+        // there only because the statement has not bound it yet.
+        let unset_elsewhere = |id: NameId, info: &Option<FlowInfo>| {
+            info.as_ref().is_some_and(|info| {
+                !info.is_settled()
+                    && !info.is_unset_at_head(&scope.loops)
+                    && !scope.is_only_declared(id, info)
+            })
+        };
+        // A certain point has the values its path wrote last, at its own point or an earlier one.
+        // That matters only for a value that leaves the name unset, and only when some point is
+        // assumed.
+        let sight = any_assumed.then(|| CertainSight::new(&points, region.first, end));
+        // For each name, its values at the points, and the number of roots that have it.
+        let mut values: SmallMap<NameId, (PointValues, usize)> = SmallMap::new();
+        for (position, (_, point, kind)) in points.iter().enumerate() {
+            let certain = kind.is_certain();
+            for (id, info) in &point.delta {
+                let (infos, rooted) = values.entry(*id).or_default();
+                *rooted += usize::from(is_root(point));
+                let seen = sight
+                    .as_ref()
+                    .is_some_and(|sight| sight.sees_write(position, *id));
+                infos.add(info, certain || seen || unset_elsewhere(*id, info));
+            }
+        }
+        // The entries at the start of the names written since then, found in one pass over the
+        // writes where many names need theirs, as at the end of a `with` statement's body, whose
+        // join runs before the flow goes back to the start.
+        let written_at_start: Option<SmallMap<NameId, Option<(&FlowInfo, u32)>>> = (values.len()
+            > KEYED_PAST)
+            .then(|| scope.flow.entries_at(region.mark).into_iter().collect());
+        let start_of = |id: NameId| match region.prefix.iter().find(|(written, _)| *written == id) {
+            Some((_, info)) => info.clone(),
+            None => {
+                let at_start = match written_at_start
+                    .as_ref()
+                    .and_then(|written| written.get(&id))
+                {
+                    Some(entry) => *entry,
+                    None => scope.flow.get_at(region.mark, id),
+                };
+                at_start
+                    .map(|(info, stamp)| scope.seen_at(region.mark, id, info, stamp).into_owned())
+            }
+        };
+        let mut names: SmallMap<NameId, (Vec<(Option<FlowInfo>, bool)>, Option<FlowInfo>)> = values
+            .into_iter()
+            .map(|(id, (mut infos, rooted))| {
+                let start = start_of(id);
+                if rooted < roots {
+                    // A point whose path wrote the name nowhere since the start has the start's
+                    // value.
+                    let certain = sight.as_ref().is_none_or(|sight| sight.sees_start(id))
+                        || start.as_ref().is_some_and(FlowInfo::is_settled)
+                        || unset_elsewhere(id, &start);
+                    infos.add(&start, certain);
+                }
+                (id, (infos.infos, start))
+            })
+            .collect();
+        // Every point of the region has what the statement wrote before the region started, where
+        // its path did not write it again.
+        for (id, info) in &region.prefix {
+            if !names.contains_key(id) {
+                names.insert(*id, (vec![(info.clone(), true)], info.clone()));
+            }
+        }
+        // The names the statement's paths wrote, which no point's path did: every point has their
+        // values from the start. Those unset there only at assumed points may be set by the
+        // paths into the join (see `RaiseValues::into_paths`).
+        let mut unwritten = Vec::new();
+        if !any_certain {
+            // A `with` body's only path into the join is its own end.
+            let written: Vec<NameId> = if region.with_body {
+                scope.flow.written_since(region.mark).collect()
+            } else {
+                let fork = scope
+                    .forks
+                    .last()
+                    .expect("the fork of the `try` statement is open");
+                fork.branches
+                    .iter()
+                    .chain(
+                        scope
+                            .finally_exits
+                            .last()
+                            .into_iter()
+                            .flat_map(|exits| exits.exits.iter().map(|exit| &exit.delta)),
+                    )
+                    .flat_map(|delta| delta.entries.iter().map(|(id, _)| *id))
+                    .collect()
+            };
+            for id in written {
+                let start = start_of(id);
+                if !names.contains_key(&id)
+                    && !unwritten.iter().any(|(seen, _)| *seen == id)
+                    && !start.as_ref().is_some_and(FlowInfo::is_settled)
+                    && !unset_elsewhere(id, &start)
+                {
+                    unwritten.push((id, start));
+                }
+            }
+        }
+        Some(RaiseValues {
+            names,
+            unwritten,
+            facts: region.facts.clone(),
+        })
+    }
+
+    /// The states where the innermost `try` statement with raise points may raise, which its
+    /// `finally` body joins (see `raise_values`).
+    pub(crate) fn finally_raise_paths(&self) -> FinallyRaises {
+        FinallyRaises(self.raise_values(RaisesOf::Finally))
+    }
+
+    /// Start an `except` clause from the state `start`, at the start of its statement's fork,
+    /// where the current flow is.
+    pub(crate) fn start_handler(&mut self, start: &HandlerStart) {
+        let flow = &mut self.current_mut().flow;
+        match &start.0 {
+            Some(delta) => {
+                for (id, info) in &delta.entries {
+                    flow.write(*id, info.clone());
+                }
+            }
+            None => flow.facts.has_terminated = true,
+        }
+    }
+
+    /// The index of the scope whose flow an exception raised here leaves: the current one or, for
+    /// code that runs in place in a scope of its own, the nearest enclosing scope that is not such
+    /// a scope. A comprehension runs in place, and so do the defaults of a `def` statement and the
+    /// keywords of a `class` statement in their annotation scope. The body of a generator
+    /// expression runs when the generator is iterated, which is taken to be where the expression
+    /// is, as its walrus targets are.
+    fn raising_scope_index(&self) -> usize {
+        (0..self.scopes.len())
+            .rev()
+            .find(|i| match self.scopes[*i].scope.kind {
+                ScopeKind::Comprehension | ScopeKind::Annotation => false,
+                ScopeKind::Class(_)
+                | ScopeKind::Function(_)
+                | ScopeKind::Method(_)
+                | ScopeKind::Module
+                | ScopeKind::TypeAlias => true,
+            })
+            .expect("the module scope encloses every scope that runs in place")
+    }
+
+    /// The scope whose flow an exception raised here leaves (see `raising_scope_index`).
+    fn raising_scope(&self) -> &Scope {
+        &self.scopes[self.raising_scope_index()].scope
+    }
+
+    /// Whether an exception raised here reaches a `try` statement whose blocks see the states
+    /// where it may raise.
+    #[inline]
+    pub(crate) fn in_raise_region(&self) -> bool {
+        self.open_raise_regions > 0 && !self.raising_scope().raise_regions.is_empty()
+    }
+
+    /// Record the raise point of `op` where it runs, if it records one (see `Op::records`). Only
+    /// `except` clauses see the point of a `raise` statement, which reaches a `finally` body as a
+    /// flow that leaves the statement early instead (see `record_try_exit`): that knows when an
+    /// `except` clause or a context manager catches it first. Reading an attribute or a name that
+    /// may be missing is an assumed raise (see `RaiseKind::Assumed`).
+    pub(crate) fn raise_point(&mut self, op: Op) {
+        if self.open_raise_regions > 0 && op.records() {
+            self.record_raise_point(None, Self::raise_kind(op));
+        }
+    }
+
+    /// Record the raise point of `op`, which runs after a jump leaves the `try` statements open
+    /// from depth `depth` on: only the ones outside it see it (see `raise_point`).
+    fn raise_point_after_jump(&mut self, op: Op, depth: usize) {
+        if op.records() {
+            self.record_raise_point(Some(depth), Self::raise_kind(op));
+        }
+    }
+
+    /// The kind of raise point that `op` records (see `raise_point`).
+    fn raise_kind(op: Op) -> RaiseKind {
+        if op == Op::Raise {
+            RaiseKind::Raise
+        } else if op == Op::Expression(Raise::Assumed) {
+            RaiseKind::Assumed
+        } else {
+            RaiseKind::Certain
+        }
+    }
+
+    /// How reading or deleting (`ctx`) `name` in the current scope may raise, which it does
+    /// exactly when the name is unset. A name of the scope that every path has set cannot raise.
+    /// One that a path may leave unset raises in the state of that path, so the raise is certain,
+    /// even though the read is then counted as setting the name, and so is that of a name of the
+    /// scope that no path has set. A class body reads a name it has not set from the enclosing
+    /// scopes, but deletes it from its own namespace. A name of an enclosing scope or the builtins
+    /// may be missing when the read runs, and so may one a star import or a `nonlocal` declaration
+    /// brings in: its raise is assumed.
+    pub(crate) fn unset_name_raise(&self, name: &Name, ctx: ExprContext) -> Raise {
+        let scope = self.current();
+        let is_own = match scope.stat.0.get(name) {
+            Some(info)
+                if matches!(
+                    info.style,
+                    StaticStyle::MutableCapture(_)
+                        | StaticStyle::MergeableImport
+                        | StaticStyle::ImplicitImport(_)
+                ) =>
+            {
+                return Raise::Assumed;
+            }
+            Some(_) => {
+                !matches!(scope.kind, ScopeKind::Class(_)) || matches!(ctx, ExprContext::Del)
+            }
+            None => false,
+        };
+        let info = scope.flow_info(Hashed::new(name));
+        // The test of a loop reads a name that the loop's body deletes, and that is set entering
+        // the loop, as the loop's head has it: unset only on the paths back to the head. Testing
+        // the condition again raises on those paths (see `Retest`), and the first test does not.
+        if ctx == ExprContext::Load
+            && let Some(open) = scope.loops.last()
+            && open.test_start.is_some()
+            && let Some((node, _)) = open.deleted.get(name)
+            && let Some(info) = &info
+            && let Some(FlowValue {
+                style: FlowStyle::MaybeInitialized(nodes),
+                ..
+            }) = &info.value
+            && nodes.as_slice() == [*node]
+        {
+            return Raise::Never;
+        }
+        match info {
+            Some(info) if info.is_settled() => Raise::Never,
+            Some(_) => Raise::Certain,
+            None if is_own => Raise::Certain,
+            None => Raise::Assumed,
+        }
+    }
+
+    /// Record a point of `kind` where an exception may be raised, for the enclosing `try`
+    /// statements whose blocks see the state there (see `RaisePoint`): all of them, or those open
+    /// outside depth `jump_depth` for an operation that runs once a jump has left the ones from
+    /// there on. Unreachable code raises nothing.
+    fn record_raise_point(&mut self, jump_depth: Option<usize>, kind: RaiseKind) {
+        let i = self.raising_scope_index();
+        let scope = &mut self.scopes[i].scope;
+        let open = scope.raise_regions.len();
+        let reach_end = jump_depth.unwrap_or(open);
+        let regions = &scope.raise_regions[..reach_end];
+        let (Some(outermost), Some(innermost)) = (regions.first(), regions.last()) else {
+            return;
+        };
+        let facts = &scope.flow.facts;
+        if facts.has_terminated || facts.is_definitely_unreachable {
+            return;
+        }
+        let start = outermost.start;
+        let first = innermost.first;
+        // The exception passes the `finally` bodies of the statements it reaches, and not those
+        // of the statements the jump left, which ran before it. One that a `try` statement's body
+        // raises under a bare `except` clause reaches no statement outside.
+        let reach = regions
+            .iter()
+            .rposition(|region| {
+                region.has_finally || (region.catches_all && region.body_end.is_none())
+            })
+            .unwrap_or(0) as u32;
+        scope.flow.record_raise_point(
+            start,
+            first,
+            reach..reach_end as u32,
+            reach_end < open,
+            kind,
+        );
+    }
+
+    /// Record the raise point of testing the innermost loop's condition again, or fetching its
+    /// next item, on a path back to its head: the end of its body, or a `continue`. The retest
+    /// runs at the loop's head, so only the `try` statements outside the loop see it. It reads the
+    /// names in the condition again, which raise where they are unset (see `unset_name_raise`).
+    fn record_retest(&mut self) {
+        if !self.in_raise_region() {
+            return;
+        }
+        let scope = self.current();
+        let Some(innermost) = scope.loops.last() else {
+            return;
+        };
+        let depth = innermost.raise_regions_depth;
+        let retest = innermost.retest.clone();
+        let name_raises: Vec<Raise> = retest
+            .names
+            .iter()
+            .map(|name| self.unset_name_raise(name, ExprContext::Load))
+            .collect();
+        if retest.may_raise || name_raises.contains(&Raise::Certain) {
+            self.raise_point_after_jump(Op::LoopRetest, depth);
+        } else if name_raises.contains(&Raise::Assumed) && Op::LoopRetest.records() {
+            self.record_raise_point(Some(depth), RaiseKind::Assumed);
+        }
+    }
+
+    /// Record the raise point of exiting the context managers of the `with` bodies from `depth`
+    /// on, which a flow leaving through a `return`, a `raise`, a `break` or a `continue` passes:
+    /// their `__exit__` runs in the state the flow leaves. Only the `try` statements outside the
+    /// innermost of those bodies see the innermost manager's exit, and the outer managers exit
+    /// in the same state for fewer of them.
+    fn record_with_exits(&mut self, depth: usize) {
+        if let Some(innermost) = self
+            .current()
+            .with_blocks
+            .get(depth..)
+            .and_then(|blocks| blocks.last())
+        {
+            // The exits run innermost first, and the managers before one may suppress what its
+            // exit raises (see `exit_with`).
+            let depth = innermost.raise_regions_depth + innermost.managers - 1;
+            self.raise_point_after_jump(Op::WithExit, depth);
+        }
     }
 
     /// Enter the body of a `try` statement whose `except` clauses bind `fallbacks`.
@@ -2812,40 +4146,11 @@ impl Scopes {
     pub(crate) fn name_shadows_enclosing_annotation_scope(&self, name: &Name) -> bool {
         // Skip the current scope, which we know isn't relevant to the check.
         for scope in self.iter_rev().skip(1) {
-            if matches!(scope.kind, ScopeKind::Annotation { .. })
-                && scope.stat.0.get(name).is_some()
-            {
+            if matches!(scope.kind, ScopeKind::Annotation) && scope.stat.0.get(name).is_some() {
                 return true;
             }
         }
         false
-    }
-
-    /// Check if a name, assumed to be a legacy type parameter, is defined as a type parameter in
-    /// any enclosing Annotation scope.
-    pub(crate) fn legacy_tparam_shadows_enclosing_annotation_scope(&self, name: &Name) -> bool {
-        match self.current().kind {
-            // A reference to a legacy tparam in a class annotation scope always re-scopes it, so
-            // any definition from an enclosing annotation scope is shadowed.
-            ScopeKind::Annotation { class_scope: true } => {
-                self.name_shadows_enclosing_annotation_scope(name)
-            }
-            ScopeKind::Annotation { class_scope: false } => {
-                // A function annotation scope can refer to an outer legacy tparam without
-                // re-scoping it unless an intervening class annotation scope blocks it.
-                self.visit_scopes(|view| {
-                    if matches!(view.scope.kind, ScopeKind::Annotation { .. })
-                        && view.static_barrier
-                    {
-                        view.scope.stat.0.get(name)
-                    } else {
-                        None
-                    }
-                })
-                .is_some()
-            }
-            _ => false,
-        }
     }
 
     pub(crate) fn function_predecessor_info(
@@ -2904,6 +4209,9 @@ impl Scopes {
         Self::collect_unused_imports(module_scope.scope.imports.clone())
     }
 
+    /// Initialize the current scope's static definitions from its statements, returning the
+    /// names that are local to a function body but have no binding, with the range of a
+    /// definition (see `Static::stmts`).
     pub(crate) fn init_current_static(
         &mut self,
         x: &[Stmt],
@@ -2912,8 +4220,10 @@ impl Scopes {
         lookup: &dyn LookupExport,
         sys_info: SysInfo,
         get_annotation_idx: &mut impl FnMut(ShortIdentifier) -> Idx<KeyAnnotation>,
-    ) {
+    ) -> Vec<(Name, TextRange)> {
+        let mut unreachable_locals = Vec::new();
         let mut initialize = |scope: &mut Scope, myself: Option<&Self>| {
+            let is_function = matches!(scope.kind, ScopeKind::Function(_) | ScopeKind::Method(_));
             let (
                 implicit_captures,
                 shadowed_implicit_builtins,
@@ -2928,8 +4238,16 @@ impl Scopes {
                 sys_info,
                 get_annotation_idx,
                 myself,
+                is_function.then_some(&mut unreachable_locals),
             );
+            let unbound_locals: SmallSet<Name> = unreachable_locals
+                .iter()
+                .filter(|(_, _, never_bound)| *never_bound)
+                .map(|(name, _, _)| name.clone())
+                .collect();
+            scope.unbound_locals = (!unbound_locals.is_empty()).then(|| Box::new(unbound_locals));
             scope.implicit_captures = implicit_captures;
+            scope.captured_writes = captured_writes(x);
             scope.shadowed_implicit_builtins = shadowed_implicit_builtins;
             scope.final_names = final_names;
             scope.final_string_values = final_string_values;
@@ -2954,6 +4272,10 @@ impl Scopes {
             initialize(&mut current.scope, Some(self));
             self.scopes.push(current);
         }
+        unreachable_locals
+            .into_iter()
+            .map(|(name, range, _)| (name, range))
+            .collect()
     }
 
     /// Check if a name is declared as `Final` at module scope.
@@ -3134,6 +4456,24 @@ impl Scopes {
         self.scopes.iter().map(|node| &node.scope).rev()
     }
 
+    /// Whether `name` here is the builtin that the `builtins` module defines: the innermost scope
+    /// whose static table has the name holds it as that builtin, or no scope has it and the
+    /// module that the builtins come from is `builtins`, and no body in the module declares the
+    /// name `global`, which may bind it in the module.
+    pub(crate) fn is_builtins_name(
+        &self,
+        name: &Name,
+        lookup: &dyn LookupExport,
+        current_module: ModuleName,
+    ) -> bool {
+        let module = match self.iter_rev().find_map(|scope| scope.stat.0.get(name)) {
+            Some(static_info) => static_info.implicit_import_module(),
+            None => builtin_module_for_name(lookup, current_module, name),
+        };
+        module == Some(ModuleName::builtins())
+            && !self.scopes.first().scope.captured_writes.contains(name)
+    }
+
     fn iter_rev_mut(&mut self) -> impl ExactSizeIterator<Item = &mut Scope> {
         self.scopes.iter_mut().map(|node| &mut node.scope).rev()
     }
@@ -3175,7 +4515,7 @@ impl Scopes {
                 {
                     return None;
                 }
-                ScopeKind::Class(_) | ScopeKind::Annotation { .. } | ScopeKind::TypeAlias => {
+                ScopeKind::Class(_) | ScopeKind::Annotation | ScopeKind::TypeAlias => {
                     // Intervening class namespaces and annotation/typealias scopes do not shadow
                     // lexical receiver variables in enclosed methods.
                 }
@@ -3440,26 +4780,6 @@ impl Scopes {
         self.current().loops.len()
     }
 
-    /// Does a `global` declaration of `name` in the current function/method scope
-    /// come with a value definition in that same scope (e.g. `global x; x = 1`)?
-    /// Such a declaration legally creates the module-level name at runtime, so it
-    /// must not be reported as referencing a missing outer definition.
-    pub(crate) fn global_capture_self_defined(&self, name: Hashed<&Name>) -> bool {
-        let current = self.current();
-        matches!(current.kind, ScopeKind::Function(_) | ScopeKind::Method(_))
-            && matches!(
-                current.stat.0.get_hashed(name),
-                Some(StaticInfo {
-                    style: StaticStyle::MutableCapture(MutableCapture {
-                        kind: MutableCaptureKind::Global,
-                        has_value_definition: true,
-                        ..
-                    }),
-                    ..
-                })
-            )
-    }
-
     /// Check if we're currently in a comprehension scope (not a generator expression).
     pub(crate) fn in_comprehension(&self) -> bool {
         matches!(self.current().kind, ScopeKind::Comprehension)
@@ -3534,12 +4854,22 @@ impl Scopes {
         Some(static_info.as_name_write_info())
     }
 
+    /// The module that a name absent from lexical scope implicitly imports, if any.
+    fn implicit_module_for_name(
+        &self,
+        lookup: &dyn LookupExport,
+        current_module: ModuleName,
+        name: &Name,
+    ) -> Option<ModuleName> {
+        builtin_module_for_name(lookup, current_module, name)
+    }
+
     /// Add a lazily-discovered builtin to the module's static scope.
     ///
     /// The binding is represented as an import so post-binding consumers that
     /// only inspect bindings can resolve it, but the implicit style lets export
     /// collection distinguish fallback builtins from real module definitions.
-    pub(crate) fn add_implicit_builtin_to_module_static(
+    pub(crate) fn add_implicit_import_to_module_static(
         &mut self,
         name: Hashed<&Name>,
         module: ModuleName,
@@ -3550,7 +4880,7 @@ impl Scopes {
         module_scope.stat.upsert(
             name.cloned(),
             range,
-            StaticStyle::ImplicitBuiltinImport(module),
+            StaticStyle::ImplicitImport(module),
             range,
             range,
             DefinitionSites::SomeValue,
@@ -3566,6 +4896,37 @@ impl Scopes {
             .shadowed_implicit_builtins
             .iter()
             .map(|(name, module)| (name.clone(), *module))
+            .collect()
+    }
+
+    /// Whether the current scope declares `name` `global` and is the only body that binds it, with
+    /// no binding of it in the module's own statements (see `StaticStyle::NestedGlobal`).
+    pub(crate) fn binds_nested_global_alone(&self, name: &Name) -> bool {
+        self.current().stat.0.get(name).is_some_and(|info| {
+            info.sites.binds_value()
+                && matches!(
+                    &info.style,
+                    StaticStyle::MutableCapture(MutableCapture {
+                        kind: MutableCaptureKind::Global,
+                        original: Ok(original),
+                        ..
+                    }) if matches!(original.style, StaticStyle::NestedGlobal { one_body: true })
+                )
+        })
+    }
+
+    /// The names of the module and the ranges of their `Anywhere` keys whose only bindings are in
+    /// function or class bodies that declare them `global` (see `StaticStyle::NestedGlobal`).
+    pub(crate) fn module_nested_globals(&self) -> Vec<(Name, TextRange)> {
+        let module_scope = self.scopes.first();
+        assert!(matches!(module_scope.scope.kind, ScopeKind::Module));
+        module_scope
+            .scope
+            .stat
+            .0
+            .iter()
+            .filter(|(_, info)| matches!(info.style, StaticStyle::NestedGlobal { .. }))
+            .map(|(name, info)| (name.clone(), info.range))
             .collect()
     }
 
@@ -3605,24 +4966,106 @@ impl Scopes {
         });
     }
 
+    /// Whether nothing has bound `name` yet on the current path: it has no entry, or one that leaves
+    /// it unset only because nothing has bound it yet, the entry a loop's head gives a name the
+    /// path entering the loop left unset or one that only a declaration made.
+    pub(crate) fn is_not_bound_yet(&self, name: &Name) -> bool {
+        let scope = self.current();
+        let Some(id) = scope.flow.id(Hashed::new(name)) else {
+            return true;
+        };
+        scope.flow_info_of(id).is_none_or(|info| {
+            info.is_unset_at_head(&scope.loops) || scope.is_only_declared(id, &info)
+        })
+    }
+
+    /// Record that the current entry of `name` is that of a declaration, such as `x: int` or a
+    /// capture of a name with no value, of a name nothing has bound yet.
+    pub(crate) fn record_declaration(&mut self, name: &Name) {
+        let scope = self.current_mut();
+        if let Some(FlowIdx::Key(idx)) = scope
+            .flow
+            .id(Hashed::new(name))
+            .and_then(|id| scope.flow_info_of(id))
+            .and_then(|info| info.value.as_ref().map(|value| value.idx))
+        {
+            scope.declarations.insert(idx);
+        }
+    }
+
     /// Handle a delete operation by marking a name as uninitialized in this flow.
     ///
     /// Don't change the type if one is present - downstream we'll emit
     /// uninitialized local errors but keep using our best guess for the type.
     pub(crate) fn mark_as_deleted(&mut self, name: &Name) {
         let scope = self.current_mut();
-        scope.flow.facts.excluded_none_pairs.invalidate(name);
-        scope
-            .flow
-            .facts
-            .guarded_initializations
-            .retain(|fact| fact.name != *name && (fact.active || fact.guard != *name));
+        forget_facts_about_deleted(&mut scope.flow.facts, name);
         scope.update_flow(Hashed::new(name), |info| {
             let mut info = info?.into_owned();
             info.value.as_mut()?.style = FlowStyle::Uninitialized;
             Some(info)
         });
         scope.deleted_names.insert(name.clone());
+    }
+
+    /// Count the flows that have left the innermost loop and the innermost `try` statement with
+    /// a `finally` body so far, and the raise points recorded, at the start of an
+    /// `except ... as name` clause.
+    pub(crate) fn handler_exits_start(&self) -> HandlerExitsStart {
+        let scope = self.current();
+        HandlerExitsStart {
+            loop_exits: scope
+                .loops
+                .last()
+                .map_or(0, |innermost| innermost.exits.len()),
+            finally_exits: scope
+                .finally_exits
+                .last()
+                .map_or(0, |innermost| innermost.exits.len()),
+            raise_points: scope.flow.raise_point_count(),
+        }
+    }
+
+    /// Delete `name` when control leaves the `except ... as name` clause that started at
+    /// `start`, as Python does however it leaves: at the clause's end, in the flows that left it
+    /// through `return`, `raise`, `break` or `continue`, and at the raise points recorded in it.
+    /// The flows are the newest exits of the innermost loop and the innermost `try` statement
+    /// with a `finally` body, the same ones as at the clause's start, since the clause closed
+    /// any it opened. A `finally` body inside the clause has already joined its raise points.
+    pub(crate) fn delete_handler_name(&mut self, start: HandlerExitsStart, name: &Name) {
+        self.mark_as_deleted(name);
+        let scope = self.current_mut();
+        let Some(id) = scope.flow.id(Hashed::new(name)) else {
+            return;
+        };
+        let loop_exits = scope
+            .loops
+            .last_mut()
+            .into_iter()
+            .flat_map(|innermost| &mut innermost.exits[start.loop_exits..])
+            .map(|(_, delta)| delta);
+        let finally_exits = scope
+            .finally_exits
+            .last_mut()
+            .into_iter()
+            .flat_map(|innermost| &mut innermost.exits[start.finally_exits..])
+            .map(|exit| &mut exit.delta);
+        let delete_in = |entries: &mut Vec<(NameId, Option<FlowInfo>)>| {
+            for (entry_id, info) in entries {
+                if *entry_id == id
+                    && let Some(value) = info.as_mut().and_then(|info| info.value.as_mut())
+                {
+                    value.style = FlowStyle::Uninitialized;
+                }
+            }
+        };
+        for delta in loop_exits.chain(finally_exits) {
+            forget_facts_about_deleted(&mut delta.facts, name);
+            delete_in(&mut delta.entries);
+        }
+        for point in scope.flow.raise_points_from_mut(start.raise_points) {
+            delete_in(&mut point.delta);
+        }
     }
 
     fn get_flow_info(&self, name: &Name) -> Option<Cow<'_, FlowInfo>> {
@@ -3662,76 +5105,77 @@ impl Scopes {
             return Some(scope.flow_info_of(id)?.idx());
         }
         let (info, stamp) = scope.flow.get_at(fork.mark, id)?;
-        Some(scope.seen_at(fork.mark, id, info, stamp).idx())
+        let base = scope.seen_at(fork.mark, id, info, stamp);
+        // A name that the branch bound since the fork's start, such as a capture of the pattern
+        // being bound, is looked up as it is now, as one with no entry at the start is.
+        if let Some(current) = scope.flow_info_of(id)
+            && current.value.as_ref().map(|value| value.idx)
+                != base.value.as_ref().map(|value| value.idx)
+        {
+            return None;
+        }
+        Some(base.idx())
     }
 
-    /// Record the names that the current branch initializes, given the narrows that decide
-    /// whether the branch runs.
+    /// Record initialized names that the current branch assigns, given the narrows that
+    /// decide whether the branch runs.
     pub(crate) fn guarded_initializations_for_current_branch(
         &self,
         narrow_ops: &NarrowOps,
-    ) -> Vec<GuardedInitialization> {
-        let Some((guard, test)) = narrow_ops.as_value_test() else {
-            return Vec::new();
-        };
+    ) -> Option<GuardedBranch> {
+        let (guard, test) = narrow_ops.as_value_test()?;
         let scope = self.current();
         let fork = scope
             .forks
             .last()
             .expect("guarded initialization requires an active fork");
         if scope.flow.facts.has_terminated || fork.range.start() < scope.relations_start {
-            return Vec::new();
+            return None;
         }
-        let Some(guard_id) = scope.flow.id(Hashed::new(guard)) else {
-            return Vec::new();
-        };
-        let Some(base_value) = scope
-            .flow
-            .get_at(fork.mark, guard_id)
-            .and_then(|(info, stamp)| {
-                scope
-                    .seen_at(fork.mark, guard_id, info, stamp)
-                    .value
-                    .clone()
-            })
-        else {
-            return Vec::new();
-        };
-        let current_idx = scope
-            .flow_info_of(guard_id)
-            .and_then(|info| Some(info.value()?.idx));
-        if Some(base_value.idx) != current_idx {
-            return Vec::new();
+        let guard_id = scope.flow.id(Hashed::new(guard))?;
+        let (info, stamp) = scope.flow.get_at(fork.mark, guard_id)?;
+        let base_value = scope
+            .seen_at(fork.mark, guard_id, info, stamp)
+            .value
+            .clone()?;
+        if Some(base_value.idx) != scope.flow_value(Hashed::new(guard)).map(|value| value.idx) {
+            return None;
         }
 
         // A name the branch did not write has its entry at the fork.
         let mut written = scope.flow.entries_at(fork.mark);
         written.sort_unstable_by_key(|(id, _)| *id);
-        written
+        let values: Vec<_> = written
             .into_iter()
             .filter_map(|(id, at_fork)| {
                 let info = scope.flow_info_of(id)?;
                 if info.initialized() == InitializationStatus::Initialized
+                    && info.value().is_some()
                     && !at_fork.is_some_and(|(base, stamp)| {
-                        scope.seen_at(fork.mark, id, base, stamp).initialized()
-                            == InitializationStatus::Initialized
+                        let base = scope.seen_at(fork.mark, id, base, stamp);
+                        base.initialized() == InitializationStatus::Initialized
+                            && base.value().map(|value| value.idx)
+                                == info.value().map(|value| value.idx)
                     })
                 {
-                    Some(GuardedInitialization {
-                        guard: guard.clone(),
-                        test: test.clone(),
-                        guard_value: base_value.idx,
-                        name: scope.flow.name(id).clone(),
-                        active: false,
-                    })
+                    // An assignment in this branch has a concrete key, even inside a loop.
+                    Some((scope.flow.name(id).clone(), info.idx().after_loops()))
                 } else {
                     None
                 }
             })
-            .collect()
+            .collect();
+        if values.is_empty() {
+            return None;
+        }
+        Some(GuardedBranch {
+            guard: guard.clone(),
+            test: test.clone(),
+            guard_value: base_value.idx,
+            values,
+        })
     }
 
-    /// Add initialization facts after merging the branches that established them.
     /// Record that `names` are initialized wherever `guard`, just assigned a value at `range`, has
     /// passed `test`.
     pub(crate) fn guard_initializations_by_value(
@@ -3754,6 +5198,7 @@ impl Scopes {
                 test: test.clone(),
                 guard_value,
                 name,
+                value: None,
                 active: false,
             };
             if fact.name != *guard && !scope.flow.facts.guarded_initializations.contains(&fact) {
@@ -3762,30 +5207,55 @@ impl Scopes {
         }
     }
 
-    pub(crate) fn add_guarded_initializations(&mut self, facts: Vec<GuardedInitialization>) {
+    /// Activate initialization facts and narrow unchanged assignments to their branch values.
+    pub(crate) fn apply_guarded_initializations(&mut self, narrow_ops: &NarrowOps) -> NarrowOps {
         let scope = self.current_mut();
-        for fact in facts {
-            // A sibling branch can change the guard before control reaches the merge.
-            if scope
-                .flow_value(Hashed::new(&fact.guard))
-                .is_some_and(|value| value.idx == fact.guard_value)
-                && !scope.flow.facts.guarded_initializations.contains(&fact)
-            {
-                scope.flow.facts.guarded_initializations.push(fact);
-            }
-        }
-    }
-
-    /// Activate the facts whose tests `narrow_ops` guarantee, without changing the values or
-    /// flow styles of their names.
-    pub(crate) fn apply_guarded_initializations(&mut self, narrow_ops: &NarrowOps) {
-        for fact in &mut self.current_mut().flow.facts.guarded_initializations {
-            if let Some((op, _)) = narrow_ops.0.get(&fact.guard)
+        let mut facts = mem::take(&mut scope.flow.facts.guarded_initializations);
+        let mut implied = NarrowOps::new();
+        for fact in &mut facts {
+            if let Some((op, range)) = narrow_ops.0.get(&fact.guard)
                 && op.implies(&fact.test)
             {
+                // Calls can replace captured names without changing their flow bindings.
+                if [&fact.guard, &fact.name]
+                    .into_iter()
+                    .any(|name| scope.captured_writes.contains(name))
+                {
+                    continue;
+                }
                 fact.active = true;
+                // Read-only captures can establish initialization.
+                // Type narrows require local values.
+                if [&fact.guard, &fact.name].into_iter().any(|name| {
+                    scope
+                        .stat
+                        .0
+                        .get(name)
+                        .is_none_or(|info| matches!(info.style, StaticStyle::MutableCapture(_)))
+                }) {
+                    continue;
+                }
+                if let Some(value) = &fact.value
+                    && scope
+                        .flow_value(Hashed::new(&fact.name))
+                        .is_some_and(|current| current.idx == value.merged_value)
+                {
+                    implied.and(
+                        fact.name.clone(),
+                        NarrowOp::Atomic(
+                            None,
+                            AtomicNarrowOp::GuardedValue {
+                                guard: value.guard,
+                                value: value.value,
+                            },
+                        ),
+                        *range,
+                    );
+                }
             }
         }
+        scope.flow.facts.guarded_initializations = facts;
+        implied
     }
 
     /// Return the current binding index and flow style for `name`, if it exists
@@ -3794,6 +5264,11 @@ impl Scopes {
         let info = self.get_flow_info(name)?;
         let value = info.value()?;
         Some((value.idx, value.style.clone()))
+    }
+
+    /// The latest binding of `name`: its most recent narrow, or else its value.
+    pub(crate) fn current_idx_for_name(&self, name: &Name) -> Option<FlowIdx> {
+        Some(self.get_flow_info(name)?.idx())
     }
 
     /// True when the currently visible binding is the module scope's binding.
@@ -3814,6 +5289,50 @@ impl Scopes {
     pub(crate) fn flow_style_for_name(&self, name: &Name) -> Option<FlowStyle> {
         let hashed = Hashed::new(name);
         self.visit_scopes(|view| Some(view.scope.flow_value(hashed)?.style.clone()))
+    }
+
+    /// The style with which an eager read of `name` in the current scope, which does not own the
+    /// name, finds it in an enclosing scope, as `look_up_name_for_read` resolves the read: the
+    /// style of the first value of the name that the read can see, or, in the scope that owns the
+    /// name and has no value of it yet, the style of its initialization there (see
+    /// `Scope::static_initialization`).
+    fn enclosing_flow_style(&self, name: &Name) -> Option<FlowStyle> {
+        let hashed = Hashed::new(name);
+        self.visit_scopes(
+            |ScopeView {
+                 lookup_depth: _,
+                 scope,
+                 flow_barrier,
+             }| {
+                let is_class = matches!(scope.kind, ScopeKind::Class(_));
+                if flow_barrier < FlowBarrier::BlockFlow
+                    && let Some(value) = scope.flow_value(hashed)
+                {
+                    // An eager read skips a class body's name that is definitely unset.
+                    if is_class
+                        && !self.is_interface
+                        && matches!(value.style, FlowStyle::Uninitialized)
+                    {
+                        return None;
+                    }
+                    return Some(value.style.clone());
+                }
+                if is_class || matches!(scope.kind, ScopeKind::Comprehension) {
+                    return None;
+                }
+                let static_info = scope.stat.0.get_hashed(hashed)?;
+                Some(
+                    match scope.static_initialization(hashed, static_info, flow_barrier) {
+                        InitializationStatus::Initialized => FlowStyle::Other,
+                        InitializationStatus::PossiblyUninitialized => {
+                            FlowStyle::PossiblyUninitialized
+                        }
+                        InitializationStatus::Uninitialized => FlowStyle::Uninitialized,
+                        InitializationStatus::Deferred(nodes) => FlowStyle::MaybeInitialized(nodes),
+                    },
+                )
+            },
+        )
     }
 
     /// Look up either `name` or `base_name.name` in the current scope, assuming we are
@@ -3867,15 +5386,12 @@ impl Scopes {
                 // An already-materialized builtin, or a fresh builtin fallback: check whether the
                 // resolving builtin module makes it a special export.
                 NameReadInfo::Anywhere {
-                    implicit_builtin_module: Some(module),
+                    implicit_import_module: Some(module),
                     ..
                 }
-                | NameReadInfo::ImplicitBuiltin { module } => {
-                    lookup.is_special_export(module, name)
-                }
+                | NameReadInfo::ImplicitImport { module } => lookup.is_special_export(module, name),
                 NameReadInfo::Flow { .. }
                 | NameReadInfo::Anywhere { .. }
-                | NameReadInfo::OuterClassTypeParameter { .. }
                 | NameReadInfo::NotFound => None,
             }
         }
@@ -3910,21 +5426,6 @@ impl Scopes {
     /// afterward or downstream lookups may panic.
     pub(crate) fn add_scoped_type_parameter_to_current_static(&mut self, name: &Identifier) {
         self.add_to_current_static(name, StaticStyle::ScopedTypeParam)
-    }
-
-    /// Add an intercepted possible legacy TParam - this is a name that's part
-    /// of the scope, but only for static type lookups, and might potentially
-    /// intercept the raw runtime value of a pre-PEP-695 legacy type variable
-    /// to turn it into a quantified type parameter.
-    pub(crate) fn add_possible_legacy_tparam_to_current_static(&mut self, name: &Identifier) {
-        // The function or class body cannot see an enclosing class scope, so it must not see
-        // a class-bound name through this entry.
-        if self.iter_rev().nth(1).is_some_and(|parent| {
-            matches!(parent.kind, ScopeKind::Class(_)) && parent.stat.0.contains_key(&name.id)
-        }) {
-            return;
-        }
-        self.add_to_current_static(name, StaticStyle::PossibleLegacyTParam)
     }
 
     /// Add a name to the current static scope.
@@ -4000,7 +5501,9 @@ impl Scopes {
                 ..
             }) if matches!(
                 original.style,
-                StaticStyle::Anywhere(_) | StaticStyle::SingleDef(_)
+                StaticStyle::Anywhere(_)
+                    | StaticStyle::SingleDef(_)
+                    | StaticStyle::NestedGlobal { .. }
             ) =>
             {
                 Some(original.range)
@@ -4148,7 +5651,7 @@ impl Scopes {
     /// A name the test assigned leaves with the entry the test gave it. A name the test only
     /// narrowed leaves with its entry after the loop's merge, narrowed the same way: that entry's
     /// value is the loop-head value the test's narrows were made from.
-    pub(crate) fn record_loop_test(&mut self, TestPath(false_path): TestPath) {
+    pub(crate) fn record_loop_test(&mut self, TestPath(false_path): TestPath, checked: Vec<Name>) {
         let scope = self.current_mut();
         let start = scope
             .loops
@@ -4203,23 +5706,21 @@ impl Scopes {
         innermost.test_exit = exit;
         innermost.test_exit_narrows = narrows;
         innermost.test_exit_pairs = pairs;
+        innermost.test_exit_checked = checked;
     }
 
-    /// Add a loop exit point to the current innermost loop with the current flow.
+    /// Leave the innermost loop through `exit` from the current flow, which reaches the loop once
+    /// it has run the `finally` bodies of the statements it leaves (see `unwind`).
     ///
     /// Return a bool indicating whether we were in a loop (if we weren't, we do nothing).
     fn add_loop_exit(&mut self, exit: LoopExit) -> bool {
-        let scope = self.current_mut();
-        let Some(innermost) = scope.loops.last_mut() else {
+        if self.current().loops.is_empty() {
             return false;
-        };
-        let finally_exits_depth = innermost.finally_exits_depth;
-        let delta = Delta {
-            entries: scope.flow.snapshot_since(innermost.mark),
-            facts: scope.flow.facts.clone(),
-        };
-        innermost.exits.push((exit, delta));
-        scope.record_finally_exit(finally_exits_depth, false);
+        }
+        // The flow leaves the constructs opened in the loop, whose `finally` bodies run on it,
+        // on its way to the loop's head or out of the loop.
+        self.unwind(Jump::Loop(exit));
+        let scope = self.current_mut();
         scope.flow.facts.has_terminated = true;
         scope.flow.facts.terminated_by_raise = false;
         scope.flow.facts.is_definitely_unreachable = true;
@@ -4253,7 +5754,7 @@ impl Scopes {
     /// Both flags must move together: `is_unreachable_from_static_test` is defined as
     /// terminated-but-not-definitely-unreachable, so restoring only one of them puts the
     /// flow in a state that suppresses diagnostics meant for version-gated code.
-    pub(crate) fn save_termination(&self) -> (bool, bool) {
+    fn save_termination(&self) -> (bool, bool) {
         let flow = &self.current().flow;
         (
             flow.facts.has_terminated,
@@ -4959,10 +6460,9 @@ impl Scopes {
         ScopeViews {
             scopes: self.iter_rev().enumerate(),
             flow_barrier: FlowBarrier::AllowFlowChecked,
-            static_barrier: false,
             from_annotation_like_scope: matches!(
                 self.current().kind,
-                ScopeKind::Annotation { .. } | ScopeKind::TypeAlias
+                ScopeKind::Annotation | ScopeKind::TypeAlias
             ),
         }
     }
@@ -4996,7 +6496,6 @@ impl Scopes {
                  lookup_depth,
                  scope,
                  flow_barrier,
-                 static_barrier: _,
              }| {
                 let flow_checked = flow_barrier == FlowBarrier::AllowFlowChecked;
                 for (name, static_info) in scope.stat.0.iter_hashed() {
@@ -5030,9 +6529,9 @@ impl Scopes {
     /// in the current scope stack.
     ///
     /// When the name is not found in any lexical scope, this falls back to implicit builtins and
-    /// reports `NameReadInfo::ImplicitBuiltin` (the builtin is not materialized here; the caller
+    /// reports `NameReadInfo::ImplicitImport` (the builtin is not materialized here; the caller
     /// decides what to do with it). This is the single name-read entry point: callers match on
-    /// the returned `NameReadInfo` and must consider the `ImplicitBuiltin` case explicitly, so a
+    /// the returned `NameReadInfo` and must consider the `ImplicitImport` case explicitly, so a
     /// new read site cannot silently forget builtins.
     pub(crate) fn look_up_name_for_read(
         &self,
@@ -5046,8 +6545,16 @@ impl Scopes {
                  lookup_depth: _,
                  scope,
                  flow_barrier,
-                 static_barrier,
              }| {
+                if matches!(scope.kind, ScopeKind::Module)
+                    && let Some(idx) = self.overlay_imports.get_hashed(name)
+                {
+                    return Some(NameReadInfo::Flow {
+                        idx: FlowIdx::Key(*idx),
+                        value_idx: None,
+                        initialized: InitializationStatus::Initialized,
+                    });
+                }
                 let is_class = matches!(scope.kind, ScopeKind::Class(_));
                 // Class body scopes are dynamic, not static, so if an eager read doesn't find a
                 // name in the current flow we keep looking. A postponed read happens after the
@@ -5057,32 +6564,6 @@ impl Scopes {
                 let static_info = scope.stat.0.get_hashed(name).filter(|static_info| {
                     !is_class || (usage.is_postponed() && static_info.sites.binds_value())
                 });
-
-                if static_barrier
-                && matches!(scope.kind, ScopeKind::Annotation { class_scope: true })
-                && let Some(static_info) = static_info
-                // Type parameters have special scoping rules that are more restrictive than
-                // runtime semantics. Apply these rules only to static type usages. Non-static
-                // usages fall through to normal lookup, which follows the runtime.
-                && usage.is_static()
-                {
-                    match static_info.style {
-                        StaticStyle::PossibleLegacyTParam
-                            if matches!(self.current().kind, ScopeKind::Annotation { .. }) =>
-                        {
-                            // This is a declaration of a new legacy tparam with the same name,
-                            // rather than a reference to the outer one. We return `None` so that
-                            // lookup continues to the raw type variable definition.
-                            return None;
-                        }
-                        StaticStyle::PossibleLegacyTParam | StaticStyle::ScopedTypeParam => {
-                            return Some(NameReadInfo::OuterClassTypeParameter {
-                                key: static_info.as_key(name.into_key()),
-                            });
-                        }
-                        _ => {}
-                    }
-                }
 
                 let flow_info = scope.flow_info(name);
                 if let Some(flow_info) = &flow_info
@@ -5133,32 +6614,18 @@ impl Scopes {
                     let forward_ref_key = static_info.as_key(name.into_key());
                     return Some(NameReadInfo::Anywhere {
                         key: forward_ref_key,
-                        // If we look up static info from the a non-barrier scope because we didn't find
-                        // flow, it is not initialized. PossibleLegacyTParam scope entries are an
-                        // exception because they are synthesized scope entries that don't exist at all
-                        // in the runtime; we treat them as always initialized to avoid false positives
-                        // for uninitialized local checks in class bodies. A class-scope entry is
-                        // only found by a postponed read, which runs after the class body.
-                        initialized: if static_info.implicit_builtin_module().is_some()
-                            || is_class
-                            || flow_barrier > FlowBarrier::AllowFlowChecked
-                            || matches!(static_info.style, StaticStyle::PossibleLegacyTParam)
-                        {
-                            InitializationStatus::Initialized
-                        } else {
-                            InitializationStatus::Uninitialized
-                        },
+                        initialized: scope.static_initialization(name, static_info, flow_barrier),
                         is_module_scope: matches!(scope.kind, ScopeKind::Module),
                         is_class_scope: is_class,
-                        implicit_builtin_module: static_info.implicit_builtin_module(),
+                        implicit_import_module: static_info.implicit_import_module(),
                     });
                 }
                 None
             },
         )
         .unwrap_or_else(|| {
-            match builtin_module_for_name(lookup, current_module, name.key()) {
-                Some(module) => NameReadInfo::ImplicitBuiltin { module },
+            match self.implicit_module_for_name(lookup, current_module, name.key()) {
+                Some(module) => NameReadInfo::ImplicitImport { module },
                 None => NameReadInfo::NotFound,
             }
         })
@@ -5168,13 +6635,15 @@ impl Scopes {
     ///
     /// Returns either a `StaticInfo` that we found, or an error indicating why we
     /// failed to find a match.
+    /// The definition that a `global` or `nonlocal` declaration of `name` refers to, and whether
+    /// it is an enclosing function's local that never has a value.
     fn look_up_name_for_mutable_capture(
         &self,
         name: Hashed<&Name>,
         kind: MutableCaptureKind,
         lookup: &dyn LookupExport,
         current_module: ModuleName,
-    ) -> Result<Box<StaticInfo>, MutableCaptureError> {
+    ) -> (Result<Box<StaticInfo>, MutableCaptureError>, bool) {
         let found = match kind {
             MutableCaptureKind::Global => self
                 .scopes
@@ -5185,21 +6654,23 @@ impl Scopes {
                 .get_hashed(name)
                 .map_or_else(
                     || {
-                        builtin_module_for_name(lookup, current_module, name.key()).map(|module| {
-                            let (char_len, char_mask) = suggestion_keys(name.key());
-                            Ok(Box::new(StaticInfo {
-                                range: TextRange::default(),
-                                style: StaticStyle::ImplicitBuiltinImport(module),
-                                first_range: TextRange::default(),
-                                last_range: TextRange::default(),
-                                char_len,
-                                char_mask,
-                                sites: DefinitionSites::SomeValue,
-                            }))
-                        })
+                        self.implicit_module_for_name(lookup, current_module, name.key())
+                            .map(|module| {
+                                let (char_len, char_mask) = suggestion_keys(name.key());
+                                Ok(Box::new(StaticInfo {
+                                    range: TextRange::default(),
+                                    style: StaticStyle::ImplicitImport(module),
+                                    first_range: TextRange::default(),
+                                    last_range: TextRange::default(),
+                                    char_len,
+                                    char_mask,
+                                    sites: DefinitionSites::SomeValue,
+                                }))
+                            })
                     },
                     |static_info| Some(Ok(Box::new(static_info.clone()))),
-                ),
+                )
+                .map(|found| (found, false)),
             MutableCaptureKind::Nonlocal => self.iter_rev().find_map(|scope| {
                 if matches!(scope.kind, ScopeKind::Class(..)) {
                     None
@@ -5212,26 +6683,36 @@ impl Scopes {
                             // If the enclosing name is a capture, look through it and also catch
                             // any mismatches between `nonlocal` and `global`.
                             StaticStyle::MutableCapture(MutableCapture {
-                                kind, original, ..
+                                kind,
+                                original,
+                                target_never_bound,
                             }) => match kind {
-                                MutableCaptureKind::Nonlocal => original.clone(),
+                                MutableCaptureKind::Nonlocal => {
+                                    (original.clone(), *target_never_bound)
+                                }
                                 MutableCaptureKind::Global => {
-                                    Result::Err(MutableCaptureError::NonlocalScope)
+                                    (Result::Err(MutableCaptureError::NonlocalScope), false)
                                 }
                             },
                             // Otherwise, the enclosing name *is* the original, but we need
                             // to check whether we fell all the way back to the global scope.
                             _ => match scope.kind {
                                 ScopeKind::Module => {
-                                    Result::Err(MutableCaptureError::NonlocalScope)
+                                    (Result::Err(MutableCaptureError::NonlocalScope), false)
                                 }
-                                _ => Result::Ok(Box::new(static_info.clone())),
+                                _ => (
+                                    Result::Ok(Box::new(static_info.clone())),
+                                    scope
+                                        .unbound_locals
+                                        .as_ref()
+                                        .is_some_and(|locals| locals.contains_hashed(name)),
+                                ),
                             },
                         })
                 }
             }),
         };
-        found.unwrap_or(Result::Err(MutableCaptureError::NotFound))
+        found.unwrap_or((Result::Err(MutableCaptureError::NotFound), false))
     }
 
     pub(crate) fn validate_mutable_capture_and_get_key(
@@ -5251,19 +6732,43 @@ impl Scopes {
                 ..
             }) => {
                 let key = capture.key_or_error(name.into_key(), kind)?;
-                let implicit_builtin_module = capture
+                let implicit_import_module = capture
                     .original
                     .as_ref()
                     .ok()
-                    .and_then(|static_info| static_info.implicit_builtin_module());
-                Ok((key, implicit_builtin_module))
+                    .and_then(|static_info| static_info.implicit_import_module());
+                Ok((key, implicit_import_module))
             }
             Some(_) | None => Err(MutableCaptureError::NotFound),
         }
     }
 
+    /// Whether a `nonlocal` declaration of `name` in the current scope refers to an enclosing
+    /// function's local that never has a value (see `Scope::unbound_locals`).
+    pub(crate) fn nonlocal_target_never_bound(&self, name: &Name) -> bool {
+        matches!(
+            self.current().stat.0.get(name),
+            Some(StaticInfo {
+                style: StaticStyle::MutableCapture(MutableCapture {
+                    kind: MutableCaptureKind::Nonlocal,
+                    target_never_bound: true,
+                    ..
+                }),
+                ..
+            })
+        )
+    }
+
     pub(crate) fn last_value_or_narrow_for(&self, name: &Name) -> Option<FlowIdx> {
-        let flow = self.get_flow_info(name)?;
+        let (scope, flow) = self
+            .iter_rev()
+            .find_map(|scope| Some((scope, scope.flow_info(Hashed::new(name))?)))?;
+        // A name that the path entering a loop left unset had no value before the loop's first
+        // iteration, which is what an assignment to it there, or in a loop nested in it, compares
+        // its annotation with.
+        if flow.left_unset_entering(name, &scope.loops, &self.loop_heads) {
+            return None;
+        }
         if flow.narrow.is_some() {
             flow.narrow.as_ref().map(|narrow| narrow.idx)
         } else {
@@ -5294,7 +6799,7 @@ impl ScopeTrace {
             if name.as_str() == "" {
                 continue;
             }
-            if static_info.implicit_builtin_module().is_some() {
+            if static_info.implicit_import_module().is_some() {
                 continue;
             }
 
@@ -5447,6 +6952,25 @@ enum Unwritten {
     AtHeadKeyed,
 }
 
+/// A path into a merge: what it changed since the merge's mark, and what it holds for a name its
+/// delta lacks. A path that stands for all the states where a statement may raise also gives each
+/// name in `more` those other values (see `RaisePaths`).
+struct MergePath {
+    delta: Delta,
+    unwritten: Unwritten,
+    more: SmallMap<NameId, Vec<Option<FlowInfo>>>,
+}
+
+impl MergePath {
+    fn new(delta: Delta, unwritten: Unwritten) -> Self {
+        Self {
+            delta,
+            unwritten,
+            more: SmallMap::new(),
+        }
+    }
+}
+
 /// A point on the current path of the current scope, with the path's facts there.
 #[must_use]
 pub(crate) struct Checkpoint {
@@ -5486,7 +7010,7 @@ impl TestPath {
 /// The point where a boolean operation or one of its operands started: an open mark and the facts
 /// of the path there.
 #[must_use]
-struct TestStart {
+pub(crate) struct TestStart {
     mark: Mark,
     /// The facts at the mark, without `last_stmt_expr`: a path through a boolean operation ends in
     /// no statement, so the merges inside it check no termination keys.
@@ -5529,6 +7053,52 @@ impl PhiKey {
 }
 
 impl<'a> BindingsBuilder<'a> {
+    /// Build initialization facts once the branches and their assignments have been merged.
+    pub(crate) fn add_guarded_initializations(&mut self, branches: Vec<GuardedBranch>) {
+        for branch in branches {
+            // A sibling branch can change the guard before control reaches the merge.
+            if !self
+                .scopes
+                .current()
+                .flow_value(Hashed::new(&branch.guard))
+                .is_some_and(|value| value.idx == branch.guard_value)
+            {
+                continue;
+            }
+            let guard_key = self.flow_idx_key(&branch.guard, branch.guard_value);
+            let scope = self.scopes.current_mut();
+            for (name, value) in branch.values {
+                let merged_value = scope
+                    .flow_value(Hashed::new(&name))
+                    .expect("a merged branch assignment has a value")
+                    .idx;
+                let fact = GuardedInitialization {
+                    guard: branch.guard.clone(),
+                    test: branch.test.clone(),
+                    guard_value: branch.guard_value,
+                    name,
+                    value: Some(GuardedValue {
+                        guard: guard_key,
+                        value,
+                        merged_value,
+                    }),
+                    active: false,
+                };
+                if let Some(existing) = scope
+                    .flow
+                    .facts
+                    .guarded_initializations
+                    .iter_mut()
+                    .find(|existing| **existing == fact)
+                {
+                    existing.value = fact.value;
+                } else {
+                    scope.flow.facts.guarded_initializations.push(fact);
+                }
+            }
+        }
+    }
+
     /// A label with its paths' termination keys, at least one of which is present.
     fn new_label(&mut self, paths: Box<[Option<Idx<Key>>]>) -> LabelId {
         let labels = &mut self.scopes.labels;
@@ -5553,11 +7123,21 @@ impl<'a> BindingsBuilder<'a> {
             NameReadInfo::Flow { idx, .. } => Some(self.flow_idx_key(name, idx)),
             NameReadInfo::Anywhere {
                 key,
-                implicit_builtin_module: None,
+                implicit_import_module: None,
                 ..
             } => Some(self.idx_for_promise(key)),
             _ => None,
         }
+    }
+
+    /// The value `idx` forwards to, through the phis that a merge or a loop's head collapsed.
+    fn forwarded(&self, mut idx: FlowIdx) -> FlowIdx {
+        while let FlowIdx::Key(key) = idx
+            && let Some(Binding::Forward(target)) = self.idx_to_binding(key)
+        {
+            idx = FlowIdx::Key(*target);
+        }
+        idx
     }
 
     /// The key of a name's value in a flow, making the key of a loop-head phi the first time it
@@ -5569,11 +7149,30 @@ impl<'a> BindingsBuilder<'a> {
         }
     }
 
-    /// Replace the loop head `head` as a value or narrow in a path's entries with the head's phi
-    /// keys.
-    fn key_head_values(&mut self, entries: &mut [(NameId, Option<FlowInfo>)], head: LoopHeadId) {
-        for (id, info) in entries {
-            let Some(info) = info else { continue };
+    /// Replace the loop head `head` as a value or narrow in a path's entries, which only the entry
+    /// of a name that the path entering the loop left unset holds (see `FlowInfo::unset_at_head`),
+    /// with the one value that the back edges carry of the name (`head_values`), as the flow after
+    /// the loop has it, and with the head's phi key elsewhere. Where no back edge writes the name,
+    /// the head has it unset on every pass, so the path has no entry for the name, as the flow
+    /// entering the loop had none.
+    fn key_head_values(
+        &mut self,
+        entries: &mut [(NameId, Option<FlowInfo>)],
+        head: LoopHeadId,
+        head_values: &SmallMap<NameId, Option<FlowIdx>>,
+    ) {
+        for (id, entry) in entries {
+            let value = head_values.get(id).copied();
+            if value == Some(None)
+                && entry
+                    .as_ref()
+                    .and_then(|info| info.value.as_ref())
+                    .is_some_and(|value| value.idx == FlowIdx::LoopHead(head))
+            {
+                *entry = None;
+                continue;
+            }
+            let Some(info) = entry else { continue };
             let idxs = info
                 .value
                 .iter_mut()
@@ -5581,11 +7180,287 @@ impl<'a> BindingsBuilder<'a> {
                 .chain(info.narrow.iter_mut().map(|narrow| &mut narrow.idx));
             for idx in idxs {
                 if *idx == FlowIdx::LoopHead(head) {
-                    let name = self.scopes.current().flow.name(*id).clone();
-                    *idx = FlowIdx::Key(self.loop_head_phi(&name, head));
+                    *idx = match value {
+                        Some(Some(value)) => value,
+                        _ => {
+                            let name = self.scopes.current().flow.name(*id).clone();
+                            FlowIdx::Key(self.loop_head_phi(&name, head))
+                        }
+                    };
                 }
             }
         }
+    }
+
+    /// The value at the head of the loop `closing` of each name that the path entering the loop
+    /// left unset, where the paths back to the head determine it (see `merge_names`): the one
+    /// value that they carry, or `None` where none of them writes the name.
+    fn head_values<'d>(
+        &self,
+        closing: &Loop,
+        paths: impl Iterator<Item = &'d Delta>,
+    ) -> SmallMap<NameId, Option<FlowIdx>> {
+        let head = FlowIdx::LoopHead(closing.head);
+        // The head entries that `FlowInfo::unset_at_head` made.
+        let unset_at_head = |entry: &FlowInfo| {
+            entry.narrow.is_none()
+                && entry.value.as_ref().is_some_and(|value| value.idx == head)
+                && closing
+                    .unset
+                    .is_some_and(|unset| entry.loop_prior == FlowIdx::Key(unset))
+        };
+        // `None` for a name that the paths carry more than one value of.
+        let mut carried: SmallMap<NameId, Option<FlowIdx>> = SmallMap::new();
+        for (id, info) in paths.flat_map(|delta| delta.entries.iter()) {
+            let Some(i) = closing.head_entry_index(*id) else {
+                continue;
+            };
+            if !unset_at_head(&closing.head_entries[i].1) {
+                continue;
+            }
+            let Some(info) = info else { continue };
+            if info.value.as_ref().is_some_and(|value| value.idx == head) {
+                continue;
+            }
+            let idx = info.idx();
+            match carried.get_mut(id) {
+                Some(value) if *value != Some(idx) => *value = None,
+                Some(_) => {}
+                None => {
+                    carried.insert(*id, Some(idx));
+                }
+            }
+        }
+        closing
+            .head_entries
+            .iter()
+            .filter(|(_, entry)| unset_at_head(entry))
+            .filter_map(|(id, _)| match carried.get(id) {
+                Some(Some(value)) => Some((*id, Some(*value))),
+                Some(None) => None,
+                None => Some((*id, None)),
+            })
+            .collect()
+    }
+
+    /// Replace the head phis that a path's entries hold with the value at the head where the
+    /// phi is one value: `head_phi_values`, or the key that the phi forwards to.
+    fn resolve_head_phis(
+        &self,
+        entries: &mut [(NameId, Option<FlowInfo>)],
+        head_phi_values: &SmallMap<Idx<Key>, FlowIdx>,
+    ) {
+        for (_, info) in entries {
+            let Some(info) = info else { continue };
+            let idxs = info
+                .value
+                .iter_mut()
+                .map(|value| &mut value.idx)
+                .chain(info.narrow.iter_mut().map(|narrow| &mut narrow.idx));
+            for idx in idxs {
+                // A chain of such phis ends where it comes back to a key it passed.
+                let mut passed = Vec::new();
+                while let FlowIdx::Key(key) = *idx {
+                    let next = match head_phi_values.get(&key) {
+                        Some(value) => *value,
+                        None => match self.idx_to_binding(key) {
+                            Some(Binding::Forward(target))
+                                if matches!(self.idx_to_key(key), Key::Phi(_)) =>
+                            {
+                                FlowIdx::Key(*target)
+                            }
+                            _ => break,
+                        },
+                    };
+                    if passed.contains(&key) {
+                        break;
+                    }
+                    passed.push(key);
+                    *idx = next;
+                }
+            }
+        }
+    }
+
+    /// Whether the type information at `idx`, an entry of `name`, may have facets: narrows and
+    /// writes of attributes and items make them, and a join keeps only those that every branch
+    /// has. So the head of a loop has no facets that the entry entering the loop lacks.
+    fn may_have_facets(&self, name: &Name, idx: FlowIdx, depth: usize) -> bool {
+        if depth > MAX_FLOW_NARROW_DEPTH {
+            return true;
+        }
+        let head = match idx {
+            FlowIdx::LoopHead(head) => head,
+            FlowIdx::Key(mut idx) => loop {
+                match self.idx_to_binding(idx) {
+                    Some(Binding::Forward(next)) => idx = *next,
+                    // A gated value has its value's facets where its path is live, and is `Never`
+                    // elsewhere.
+                    Some(Binding::Gated(x)) => idx = x.1,
+                    // Solving drops a branch whose termination key is `Never`, so the join keeps
+                    // the facets that every branch without one has, or, if every branch has one,
+                    // those of any of them.
+                    Some(Binding::Phi(_, branches, _)) => {
+                        let may_have = |branch: &BranchInfo| {
+                            self.may_have_facets(name, FlowIdx::Key(branch.value_key), depth + 1)
+                        };
+                        let mut kept = branches.iter().filter(|branch| branch.reach.is_none());
+                        return match kept.next() {
+                            Some(first) => may_have(first) && kept.all(may_have),
+                            None => branches.iter().any(may_have),
+                        };
+                    }
+                    Some(Binding::LoopPhi(phi)) => {
+                        return self.may_have_facets(name, FlowIdx::Key(phi.entering), depth + 1);
+                    }
+                    Some(
+                        Binding::Narrow(..)
+                        | Binding::AssignToAttribute(_)
+                        | Binding::AssignToSubscript(_)
+                        | Binding::Delete(_)
+                        | Binding::ClearFacets(_),
+                    ) => return true,
+                    Some(_) => return false,
+                    // A key without a binding yet is the head phi of an open loop, which the loop
+                    // binds when it closes, or a key whose binding we cannot see yet.
+                    None => {
+                        match self.scopes.current().loops.iter().find(|open| {
+                            self.scopes.loop_heads[open.head.0 as usize]
+                                .phis()
+                                .get(name)
+                                .is_some_and(|phi| *phi == idx)
+                        }) {
+                            Some(open) => break open.head,
+                            None => return true,
+                        }
+                    }
+                }
+            },
+        };
+        let scope = self.scopes.current();
+        let entering = scope
+            .loops
+            .iter()
+            .find(|open| open.head == head)
+            .and_then(|open| {
+                let id = scope.flow.id(Hashed::new(name))?;
+                Some(scope.flow.get_at(open.mark, id)?.0.idx())
+            });
+        entering.is_some_and(|entering| self.may_have_facets(name, entering, depth + 1))
+    }
+
+    /// What a loop's back edge with the value `idx` carries to the loop-head phi `head`, if `idx`
+    /// is a plain merge that has `head` among its operands, directly or through other plain merges:
+    /// the merge without `head`, which is `None` when nothing else is left. The phi joins itself
+    /// anyway, so it has the same least fixpoint with the merge without `head`, which does not
+    /// depend on it. The copy keeps the conditions under which each other operand reaches the merge.
+    fn back_edge_without_head(
+        &mut self,
+        name: &Name,
+        idx: Idx<Key>,
+        head: Idx<Key>,
+        depth: usize,
+    ) -> Option<Option<Idx<Key>>> {
+        if idx == head {
+            return Some(None);
+        }
+        if depth >= MAX_BACK_EDGE_MERGE_DEPTH {
+            return None;
+        }
+        let Some(Binding::Phi(JoinStyle::SimpleMerge, branches, None)) = self.idx_to_binding(idx)
+        else {
+            return None;
+        };
+        let branches = branches.clone();
+        let mut changed = false;
+        let mut kept = Vec::with_capacity(branches.len());
+        for branch in branches {
+            match self.back_edge_without_head(name, branch.value_key, head, depth + 1) {
+                None => kept.push(branch),
+                Some(None) => changed = true,
+                Some(Some(value_key)) => {
+                    changed = true;
+                    kept.push(BranchInfo {
+                        value_key,
+                        reach: branch.reach,
+                    });
+                }
+            }
+        }
+        if !changed {
+            return None;
+        }
+        match kept.as_slice() {
+            [] => Some(None),
+            [only] if only.reach.is_none() => Some(Some(only.value_key)),
+            _ => {
+                let key = Key::LoopBackEdge(Box::new((
+                    name.clone(),
+                    self.idx_to_key(idx).range(),
+                    self.idx_to_key(head).range(),
+                )));
+                // Every back edge that carries the merge carries the same copy.
+                let copy = self.idx_for_promise(key);
+                if self.idx_to_binding(copy).is_none() {
+                    self.insert_binding_idx(
+                        copy,
+                        Binding::Phi(JoinStyle::SimpleMerge, kept.into_boxed_slice(), None),
+                    );
+                }
+                Some(Some(copy))
+            }
+        }
+    }
+
+    /// Whether the name `id`, with the entry `entering` entering the loop `closing` (or its entry
+    /// at the head, which keeps the same prior), is one that the path entering an enclosing loop
+    /// left unset and that the scope binds only in `closing`'s body. The name then enters
+    /// `closing` with the enclosing loop's head phi, which joins the unset value with the values
+    /// that `closing` leaves the name with on earlier passes of the enclosing loop. Each of those
+    /// is a value that `closing`'s back edges or `break`s carry, so the flow leaving `closing` at
+    /// its head needs only the back edges' values, as for a name that enters unset, and a `break`
+    /// that has not written the name since the head needs none.
+    fn is_nested_unset(&self, id: NameId, entering: &FlowInfo, closing: &Loop) -> bool {
+        let scope = self.scopes.current();
+        let name = scope.flow.name(id);
+        entering.left_unset_entering(name, &scope.loops, &self.scopes.loop_heads)
+            && !closing.header_targets.contains(name)
+            && scope.stat.0.get(name).is_some_and(|info| {
+                closing.range.start() <= info.first_range.start()
+                    && info.last_range.end() <= closing.body_end
+            })
+    }
+
+    /// `info`, unset: a read of it reports the name as uninitialized.
+    fn uninitialized(mut info: FlowInfo) -> FlowInfo {
+        if let Some(value) = &mut info.value {
+            value.style = FlowStyle::Uninitialized;
+        }
+        info
+    }
+
+    /// Whether `idx`, a value of `name`, is the head of the loop `head`, before or after its key
+    /// is made.
+    fn flow_idx_is_head(&self, name: &Name, idx: FlowIdx, head: LoopHeadId) -> bool {
+        match idx {
+            FlowIdx::LoopHead(other) => other == head,
+            FlowIdx::Key(idx) => {
+                self.scopes.loop_heads[head.0 as usize].phis().get(name) == Some(&idx)
+            }
+        }
+    }
+
+    /// The key a read of the local `name` finds where it is unset.
+    fn unset_read_idx(&mut self, name: &Name) -> Idx<Key> {
+        let key = self
+            .scopes
+            .current()
+            .stat
+            .0
+            .get(name)
+            .expect("a name the loop leaves unset is a local of the scope")
+            .as_key(name);
+        self.idx_for_promise(key)
     }
 
     /// The key of a name's phi at a loop's head, made the first time it is needed.
@@ -5599,6 +7474,156 @@ impl<'a> BindingsBuilder<'a> {
             .phis_mut()
             .insert(name.clone(), idx);
         idx
+    }
+
+    /// Join the end of a `with` statement's body, which is live, with the states where its later
+    /// context managers and its body may raise, which the code after the statement runs in if a
+    /// manager suppresses the exception. `raises` has the states of each region (see
+    /// `exit_with_raise_regions`), the first manager's first, with the range of its key: the
+    /// managers up to its own, whose context expressions are at `contexts`, may suppress them, so
+    /// those paths end at the key, which solves to `Never` if none of them can suppress an
+    /// exception, and the join drops them then. `entry`, where the first manager was entered, is
+    /// the innermost open checkpoint.
+    pub(crate) fn join_suppressed_raises(
+        &mut self,
+        entry: &Checkpoint,
+        raises: Vec<(SuppressedRaises, TextRange)>,
+        contexts: &[TextRange],
+        kind: IsAsync,
+        range: TextRange,
+    ) {
+        if raises.iter().all(|(raises, _)| raises.0.is_none()) {
+            return;
+        }
+        // A statement that wrote nothing, on its way to its end or to any point where it may raise,
+        // may raise only in the state it started in, which its end has too, so the join would
+        // change nothing.
+        if self
+            .scopes
+            .current()
+            .flow
+            .written_since(entry.mark)
+            .next()
+            .is_none()
+            && raises.iter().all(|(raises, _)| {
+                raises
+                    .0
+                    .as_ref()
+                    .is_none_or(|values| values.names.is_empty() && values.unwritten.is_empty())
+            })
+        {
+            return;
+        }
+        let exits = self.context_exits(contexts, kind);
+        let suppression = |k: usize| SuppressedException {
+            exits: exits[..=k].to_vec().into_boxed_slice(),
+            body: None,
+        };
+        let raises: Vec<(RaiseValues, TextRange, SuppressedException)> = raises
+            .into_iter()
+            .enumerate()
+            .filter_map(|(k, (raises, key_range))| Some((raises.0?, key_range, suppression(k))))
+            .collect();
+        let Some((first, _, _)) = raises.first() else {
+            return;
+        };
+        // Every region starts where the first manager was entered.
+        let base = first.facts.clone();
+        let scope = self.scopes.current_mut();
+        let end = Delta {
+            entries: scope.flow.take_since(entry.mark),
+            facts: mem::take(&mut scope.flow.facts),
+        };
+        let mut raised = Vec::new();
+        for (values, key_range, suppression) in raises {
+            let suppresses = self.insert_binding(
+                Key::SuppressedException(key_range),
+                Binding::SuppressedException(Box::new(suppression)),
+            );
+            let mut paths = values.into_paths(&[&end]);
+            paths.facts.last_stmt_expr = Some(suppresses);
+            raised.push(paths);
+        }
+        // A point inside a loop that the body closed holds the key of the loop's head for a name
+        // the loop did not change, which forwards to the name's value entering the loop. Where
+        // that is the end's value, the path takes the end's key for it, so that the join makes no
+        // phi of two keys of one value, which would hide the value's first use from an empty
+        // container assigned before the statement.
+        let flow = &self.scopes.current().flow;
+        let end_index: SmallMap<NameId, usize> = end
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, (id, _))| (*id, i))
+            .collect();
+        let at_end = |id: NameId| match end_index.get(&id) {
+            Some(i) => end.entries[*i].1.as_ref(),
+            None => flow.get(id).map(|(info, _)| info),
+        };
+        for (id, infos) in raised.iter_mut().flat_map(|paths| &mut paths.names) {
+            let at_end = at_end(*id);
+            for info in infos {
+                if let Some(raised_info) = info
+                    && let Some(at_end) = at_end
+                    && let (Some(value), Some(end_value)) = (&raised_info.value, &at_end.value)
+                    && value.idx != end_value.idx
+                    && value.style == end_value.style
+                    && self.forwarded(value.idx) == self.forwarded(end_value.idx)
+                {
+                    raised_info.value = at_end.value.clone();
+                }
+            }
+        }
+        // Where no manager may suppress an exception, the paths where the body may raise are dead,
+        // and the join must not depend on their values, which can hold a loop's head and its
+        // narrows and so bring them into the loop's fixpoint: each value of a name on such a path
+        // that differs from the end's joins through its path's key (see `Binding::Gated`).
+        let to_gate: Vec<(usize, usize, usize, Idx<Key>, Name, FlowIdx)> = raised
+            .iter()
+            .enumerate()
+            .flat_map(|(path, paths)| {
+                let gate = paths
+                    .facts
+                    .last_stmt_expr
+                    .expect("the states where the body may raise end at their key");
+                paths
+                    .names
+                    .iter()
+                    .enumerate()
+                    .flat_map(move |(name, (id, infos))| {
+                        let at_end = at_end(*id);
+                        infos.iter().enumerate().filter_map(move |(value, info)| {
+                            let info = info.as_ref()?;
+                            at_end
+                                .is_none_or(|at_end| at_end.idx() != info.idx())
+                                .then(|| {
+                                    (path, name, value, gate, flow.name(*id).clone(), info.idx())
+                                })
+                        })
+                    })
+            })
+            .collect();
+        let mut gated = SmallMap::new();
+        for (path, name, value, gate, name_of, idx) in to_gate {
+            let gated_value = self.flow_idx_key(&name_of, idx);
+            let key = *gated.entry((gate, gated_value)).or_insert_with(|| {
+                self.insert_binding(
+                    Key::Gated(Box::new((gate, gated_value, range))),
+                    Binding::Gated(Box::new((gate, gated_value))),
+                )
+            });
+            let info = raised[path].names[name].1[value]
+                .as_mut()
+                .expect("a value to gate is on the path");
+            info.narrow = Some(FlowNarrow {
+                idx: FlowIdx::Key(key),
+            });
+            info.narrow_depth = 1;
+        }
+        let paths = iter::once(MergePath::new(end, Unwritten::AtMark))
+            .chain(raised.into_iter().map(RaisePaths::into_merge_path))
+            .collect();
+        self.merge_flow(base, paths, range, MergeStyle::Exclusive, None);
     }
 
     /// Join only new plain narrows of unchanged local values with the suppression baseline.
@@ -5739,6 +7764,17 @@ impl<'a> BindingsBuilder<'a> {
                     self.idx_for_promise(Key::Phi(Box::new((name.clone(), phi_key.range))))
                 }
             };
+            // Only a join of narrows of a base needs the writes, which it joins as reassignments of
+            // the base's attributes and items. At a loop's head, that is a join of back edges that
+            // keep the value entering the loop and wrote some of its facets.
+            let written_facets = (matches!(join_style, JoinStyle::NarrowOf(_))
+                && !facet_writes.is_empty())
+            .then(|| {
+                self.scopes
+                    .written_facets
+                    .push(facet_writes.iter().copied().collect());
+                WrittenFacetsId::new(self.scopes.written_facets.len() - 1)
+            });
             let binding = match loop_phi {
                 Some((prior, entering)) => {
                     let prior = self.flow_idx_key(name, prior);
@@ -5750,35 +7786,23 @@ impl<'a> BindingsBuilder<'a> {
                         prior,
                         entering: self.flow_idx_key(name, entering),
                         branches,
+                        written_facets,
                     }))
                 }
-                None => {
-                    // Only a join of narrows of a base needs the writes, which it joins as
-                    // reassignments of the base's attributes and items.
-                    let written_facets = (matches!(join_style, JoinStyle::NarrowOf(_))
-                        && !facet_writes.is_empty())
-                    .then(|| {
-                        self.scopes
-                            .written_facets
-                            .push(facet_writes.iter().copied().collect());
-                        WrittenFacetsId::new(self.scopes.written_facets.len() - 1)
-                    });
-                    Binding::Phi(
-                        join_style.map(|idx| self.flow_idx_key(name, *idx)),
-                        branch_infos
-                            .into_iter()
-                            .map(|(idx, path)| BranchInfo {
-                                value_key: self.flow_idx_key(name, idx),
-                                reach: path.map(|path| LabelPath {
-                                    label: label
-                                        .expect("a path with a termination key has a label"),
-                                    path,
-                                }),
-                            })
-                            .collect(),
-                        written_facets,
-                    )
-                }
+                None => Binding::Phi(
+                    join_style.map(|idx| self.flow_idx_key(name, *idx)),
+                    branch_infos
+                        .into_iter()
+                        .map(|(idx, path)| BranchInfo {
+                            value_key: self.flow_idx_key(name, idx),
+                            reach: path.map(|path| LabelPath {
+                                label: label.expect("a path with a termination key has a label"),
+                                path,
+                            }),
+                        })
+                        .collect(),
+                    written_facets,
+                ),
             };
             self.insert_binding_idx(phi_idx, binding);
             FlowIdx::Key(phi_idx)
@@ -5805,12 +7829,25 @@ impl<'a> BindingsBuilder<'a> {
         n_branches: usize,
         label: Option<LabelId>,
     ) -> FlowInfo {
-        let base_idx = merge_item.base.as_ref().map(|base| base.idx());
+        // A name that the path entering a loop left unset joins its value at the loop's head as a
+        // merge joins a name with no entry before it, so the join does not depend on the head.
+        let base_idx = merge_item
+            .base
+            .as_ref()
+            .filter(|base| {
+                !base.left_unset_entering(
+                    name,
+                    &self.scopes.current().loops,
+                    &self.scopes.loop_heads,
+                )
+            })
+            .map(|base| base.idx());
         let base_value = merge_item
             .base
             .as_ref()
             .and_then(|base| Some(base.value.as_ref()?.idx));
         let base_facet_writes = merge_item.base.as_ref().and_then(|base| base.facet_writes);
+        let base_entry_idx = merge_item.base.as_ref().map(FlowInfo::idx);
         let mut merge_branches = merge_item.branches;
         // Track if base has a value for this name (for LoopDefinitelyRuns init check)
         let base_has_value = merge_item.base.as_ref().is_some_and(|b| b.value.is_some());
@@ -5844,8 +7881,8 @@ impl<'a> BindingsBuilder<'a> {
         };
         // Collect the idxs.
         //
-        // Skip over all branches whose value is the phi - this is only possible
-        // in loops, and it benefits us by:
+        // Skip over all branches whose value is the phi, unless they wrote to its attributes or
+        // items - this is only possible in loops, and it benefits us by:
         // - Allowing us to skip over branches that either don't change the binding
         //   at all or only perform narrow operations. In many cases, this can
         //   allow us to avoid the loop recursion altogether.
@@ -5867,6 +7904,9 @@ impl<'a> BindingsBuilder<'a> {
         // termination keys of the branches that carry it, or `None` once one of them has no key.
         let mut styled_values: Vec<(FlowIdx, usize, Option<Vec<Idx<Key>>>)> =
             Vec::with_capacity(merge_branches.len());
+        // Past `KEYED_PAST` of `styled_values`, the first with each value, so that finding one
+        // takes constant time however many branches the merge has.
+        let mut styled_by_value: SmallMap<FlowIdx, usize> = SmallMap::new();
         let n_merge_branches = merge_branches.len();
         let mut n_values = 0;
         let mut n_possibly_set_branches = 0;
@@ -5882,12 +7922,36 @@ impl<'a> BindingsBuilder<'a> {
         let base_position = (added_base_to_merge
             && matches!(merge_style, MergeStyle::LoopDefinitelyRuns))
         .then(|| merge_branches.len() - 1);
-        for (position, merge_branch) in merge_branches.into_iter().enumerate() {
-            let style = merge_branch
+        // A scope that does not own a name, such as a comprehension reading a name of the function
+        // around it, sees the enclosing scope's value of the name wherever it holds no value of its
+        // own. A branch without a value of its own then leaves the name as initialized as a read
+        // there finds it in the enclosing scopes (see `Scopes::enclosing_flow_style`), rather than
+        // unset.
+        let enclosing_style = if merge_branches.iter().any(|branch| {
+            branch
                 .flow_info
                 .as_ref()
-                .and_then(|flow_info| flow_info.value.as_ref())
-                .map(|v| &v.style);
+                .is_some_and(|info| info.value.is_none())
+        }) && merge_branches.iter().any(|branch| {
+            branch
+                .flow_info
+                .as_ref()
+                .is_some_and(|info| info.value.is_some())
+        }) && !self.scopes.current_static_contains(name)
+        {
+            self.scopes.enclosing_flow_style(name)
+        } else {
+            None
+        };
+        for (position, merge_branch) in merge_branches.into_iter().enumerate() {
+            let style =
+                merge_branch
+                    .flow_info
+                    .as_ref()
+                    .and_then(|flow_info| match &flow_info.value {
+                        Some(v) => Some(&v.style),
+                        None => enclosing_style.as_ref(),
+                    });
             // A branch that may have left the name unset, such as one carrying what a loop that
             // may run zero times left behind, leaves it unset at the merge only if the branch
             // reaches it. With a termination key, that is decided at solve time like a missing
@@ -5910,52 +7974,141 @@ impl<'a> BindingsBuilder<'a> {
             };
             let branch_idx = flow_info.idx();
             branch_facet_writes.push(flow_info.facet_writes);
+            // A back edge whose value is a plain merge with the loop-head phi among its operands
+            // carries the merge without the phi instead, so the phi and the merge make no cycle.
+            let without_head = if merge_style.is_loop()
+                && flow_info.narrow.is_none()
+                && let Some(head) = phi_key.promised
+                && let Some(FlowValue {
+                    idx: FlowIdx::Key(value),
+                    ..
+                }) = &flow_info.value
+            {
+                self.back_edge_without_head(name, *value, head, 0)
+            } else {
+                None
+            };
+            let reach = merge_branch.termination_key.map(|_| merge_branch.path);
 
             // The BranchInfo always sees the branch_idx, which will be
             // a narrow if one exists, otherwise the value. Each branch may have a
             // termination key, which potentially causes us to ignore it in the Phi based
             // on Never/NoReturn type information.
+            let branch_idx = match without_head {
+                Some(Some(value)) => FlowIdx::Key(value),
+                // The merge has nothing but the phi, so the back edge keeps the head's value.
+                Some(None) => phi_key.promised.map_or(branch_idx, FlowIdx::Key),
+                None => branch_idx,
+            };
             if !phi_key.is_phi(branch_idx) {
-                branch_infos.push((
-                    branch_idx,
-                    merge_branch.termination_key.map(|_| merge_branch.path),
-                ));
+                branch_infos.push((branch_idx, reach));
             }
 
-            if let Some(v) = flow_info.value {
-                // A branch that does not define the name still contributes its idx to type
-                // inference.
-                if defines {
-                    n_values += 1;
-                }
-                if phi_key.is_phi(v.idx) {
-                    continue;
-                }
-                value_idxs.insert(v.idx);
-                // Branches can share a value with different styles, such as a `break` that
-                // assigned it and the fall-through of a loop that may not have run, so a
-                // value is deduplicated only together with its style.
-                if !unset_unless_terminated {
-                    if let Some((_, _, keys)) = styled_values
-                        .iter_mut()
-                        .find(|(idx, position, _)| *idx == v.idx && styles[*position] == v.style)
-                    {
-                        *keys =
-                            keys.take()
-                                .zip(merge_branch.termination_key)
-                                .map(|(mut keys, key)| {
-                                    keys.push(key);
-                                    keys
-                                });
+            let (carried, keeps_phi) = match flow_info.value {
+                Some(v) => {
+                    // A branch that does not define the name still contributes its idx to type
+                    // inference.
+                    if defines {
+                        n_values += 1;
+                    }
+                    let value_idx = match without_head {
+                        Some(Some(value)) => FlowIdx::Key(value),
+                        Some(None) => phi_key.promised.map_or(v.idx, FlowIdx::Key),
+                        None => v.idx,
+                    };
+                    let keeps_phi = phi_key.is_phi(value_idx);
+                    if keeps_phi {
+                        // A back edge that keeps the loop-head value adds nothing to the phi if it
+                        // only narrowed the value. Writes to the value's attributes and items are
+                        // not narrows, so a back edge that made one joins the phi, unless the entry
+                        // entering the loop has no facets that the writes could change: the join
+                        // keeps only the facets that every branch has.
+                        if self
+                            .scopes
+                            .facet_writes
+                            .since(flow_info.facet_writes, base_facet_writes)
+                            .next()
+                            .is_some()
+                            && base_entry_idx.is_some_and(|idx| self.may_have_facets(name, idx, 0))
+                        {
+                            branch_idxs.insert(branch_idx);
+                        }
+                        // Such a back edge may still have left the name unset on some of its
+                        // paths, as when it deleted the name on one of them, so its style joins
+                        // the merge.
+                        if unset_unless_terminated
+                            || !matches!(
+                                v.style,
+                                FlowStyle::PossiblyUninitialized | FlowStyle::MaybeInitialized(_)
+                            )
+                        {
+                            continue;
+                        }
                     } else {
-                        styled_values.push((
-                            v.idx,
-                            styles.len(),
-                            merge_branch.termination_key.map(|key| vec![key]),
-                        ));
-                        styles.push(v.style);
+                        value_idxs.insert(value_idx);
+                    }
+                    (Some((v.idx, v.style)), keeps_phi)
+                }
+                // The enclosing scope's value joins no phi of this scope, and only its style counts.
+                None => (
+                    enclosing_style.clone().map(|style| {
+                        if defines {
+                            n_values += 1;
+                        }
+                        (branch_idx, style)
+                    }),
+                    false,
+                ),
+            };
+            // Branches can share a value with different styles, such as a `break` that assigned it
+            // and the fall-through of a loop that may not have run, so a value is deduplicated
+            // only together with its style.
+            if let Some((idx, style)) = carried
+                && !unset_unless_terminated
+            {
+                let find = |styled_values: &[(FlowIdx, usize, _)]| {
+                    styled_values
+                        .iter()
+                        .position(|(seen, position, _)| *seen == idx && styles[*position] == style)
+                };
+                let found = if styled_by_value.is_empty() {
+                    find(&styled_values)
+                } else {
+                    match styled_by_value.get(&idx) {
+                        Some(&first) if styles[styled_values[first].1] == style => Some(first),
+                        // A value with another style is rare.
+                        Some(_) => find(&styled_values),
+                        None => None,
+                    }
+                };
+                if let Some((_, _, keys)) = found.map(|i| &mut styled_values[i]) {
+                    *keys = keys
+                        .take()
+                        .zip(merge_branch.termination_key)
+                        .map(|(mut keys, key)| {
+                            keys.push(key);
+                            keys
+                        });
+                } else {
+                    styled_values.push((
+                        idx,
+                        styles.len(),
+                        merge_branch.termination_key.map(|key| vec![key]),
+                    ));
+                    styles.push(style);
+                    if !styled_by_value.is_empty() {
+                        styled_by_value
+                            .entry(idx)
+                            .or_insert(styled_values.len() - 1);
+                    } else if styled_values.len() > KEYED_PAST {
+                        for (i, (seen, _, _)) in styled_values.iter().enumerate() {
+                            styled_by_value.entry(*seen).or_insert(i);
+                        }
                     }
                 }
+            }
+            if keeps_phi {
+                continue;
             }
             branch_idxs.insert(branch_idx);
         }
@@ -6187,7 +8340,7 @@ impl<'a> BindingsBuilder<'a> {
     fn merge_flow(
         &mut self,
         base: PathFacts,
-        branches: Vec<(Delta, Unwritten)>,
+        branches: Vec<MergePath>,
         range: TextRange,
         merge_style: MergeStyle,
         closing: Option<&Loop>,
@@ -6195,9 +8348,9 @@ impl<'a> BindingsBuilder<'a> {
         // Short circuit when there is only one flow. Note that we can never short
         // circuit for loops, because (a) we need to merge with the base flow, and
         // (b) we have already promised the phi keys so we'll panic if we short-circuit.
-        if !merge_style.is_loop() && branches.len() == 1 {
-            let (delta, unwritten) = branches.into_iter().next().unwrap();
-            self.adopt(delta, unwritten, closing);
+        if !merge_style.is_loop() && branches.len() == 1 && branches[0].more.is_empty() {
+            let path = branches.into_iter().next().unwrap();
+            self.adopt(path.delta, path.unwritten, closing);
             return;
         }
 
@@ -6207,13 +8360,26 @@ impl<'a> BindingsBuilder<'a> {
         // we'll use the terminated branches.
         let (terminated_branches, live_branches): (Vec<_>, Vec<_>) = branches
             .into_iter()
-            .partition(|(delta, _)| delta.facts.has_terminated);
+            .partition(|path| path.delta.facts.has_terminated);
         let has_terminated = live_branches.is_empty() && !merge_style.is_loop();
         // An enclosing `with` can only resume the merged flow if at least one of the
         // paths that terminated it raised.
         let any_terminated_by_raise = terminated_branches
             .iter()
-            .any(|(delta, _)| delta.facts.terminated_by_raise);
+            .any(|path| path.delta.facts.terminated_by_raise);
+        // A plain `Loop` may skip its body entirely, so the pre-loop flow stays a possible
+        // path past it. `LoopDefinitelyRuns` means the body runs at least once, so it does
+        // not. When no branch is live, the terminated ones decide: a branch that terminated
+        // at a static test, such as a platform check, is not definitely unreachable.
+        let all_are_unreachable = (!matches!(merge_style, MergeStyle::Loop)
+            || base.is_definitely_unreachable)
+            && if live_branches.is_empty() {
+                &terminated_branches
+            } else {
+                &live_branches
+            }
+            .iter()
+            .all(|path| path.delta.facts.is_definitely_unreachable);
         let flows = if has_terminated {
             terminated_branches
         } else {
@@ -6223,8 +8389,8 @@ impl<'a> BindingsBuilder<'a> {
         if !merge_style.is_loop()
             && let Some((first, rest)) = flows.split_first()
         {
-            guarded_initializations = first.0.facts.guarded_initializations.clone();
-            for (flow, _) in rest {
+            guarded_initializations = first.delta.facts.guarded_initializations.clone();
+            for flow in rest.iter().map(|path| &path.delta) {
                 // A fact is kept only if every path has it, so a path without facts leaves none.
                 if flow.facts.guarded_initializations.is_empty() {
                     guarded_initializations.clear();
@@ -6233,30 +8399,24 @@ impl<'a> BindingsBuilder<'a> {
                     break;
                 }
                 // Keep facts on every path, active only if they are active on every path.
-                let active_by_fact: SmallMap<_, bool> = flow
+                let facts_by_key: SmallMap<_, &GuardedInitialization> = flow
                     .facts
                     .guarded_initializations
                     .iter()
-                    .map(|other| (other.key(), other.active))
+                    .map(|other| (other.key(), other))
                     .collect();
                 guarded_initializations.retain_mut(|fact| {
-                    let Some(&other_active) = active_by_fact.get(&fact.key()) else {
+                    let Some(&other) = facts_by_key.get(&fact.key()) else {
                         return false;
                     };
-                    fact.active &= other_active;
+                    fact.active &= other.active;
+                    if fact.value != other.value {
+                        fact.value = None;
+                    }
                     true
                 });
             }
         }
-        // A plain `Loop` may skip its body entirely, so the pre-loop flow stays a possible
-        // path past it. `LoopDefinitelyRuns` means the body runs at least once, so it does
-        // not.
-        let all_are_unreachable = (!matches!(merge_style, MergeStyle::Loop)
-            || base.is_definitely_unreachable)
-            && flows
-                .iter()
-                .all(|(delta, _)| delta.facts.is_definitely_unreachable);
-
         // For a regular loop, we merge the base so there's one extra branch being merged.
         // For LoopDefinitelyRuns, we don't count the base as an extra branch because we
         // know the loop body will definitely execute at least once.
@@ -6270,7 +8430,7 @@ impl<'a> BindingsBuilder<'a> {
         // Collect all termination keys from flows (for building dense MergeItems)
         let all_termination_keys: Vec<Option<Idx<Key>>> = flows
             .iter()
-            .map(|(delta, _)| delta.facts.last_stmt_expr)
+            .map(|path| path.delta.facts.last_stmt_expr)
             .collect();
         // The merge's label, through which every phi at the merge finds the termination keys of
         // its branches' paths. A loop's last path is the one entering it. A merge none of whose
@@ -6286,10 +8446,10 @@ impl<'a> BindingsBuilder<'a> {
 
         let first_last_func_def = flows
             .first()
-            .and_then(|(delta, _)| delta.facts.last_func_def.clone());
+            .and_then(|path| path.delta.facts.last_func_def.clone());
         let last_func_def = if flows
             .iter()
-            .all(|(delta, _)| delta.facts.last_func_def == first_last_func_def)
+            .all(|path| path.delta.facts.last_func_def == first_last_func_def)
         {
             first_last_func_def
         } else {
@@ -6349,8 +8509,8 @@ impl<'a> BindingsBuilder<'a> {
         // that always runs and always exits through `return`.
         let attribute_flows = flows
             .iter()
-            .filter(|(delta, _)| !delta.facts.is_definitely_unreachable)
-            .map(|(delta, _)| (&delta.facts, delta.facts.last_stmt_expr))
+            .filter(|path| !path.delta.facts.is_definitely_unreachable)
+            .map(|path| (&path.delta.facts, path.delta.facts.last_stmt_expr))
             .chain(include_base.then_some((&base, None)));
         let mut attribute_names = SmallSet::new();
         for (facts, _) in attribute_flows.clone() {
@@ -6375,16 +8535,27 @@ impl<'a> BindingsBuilder<'a> {
         let excluded_none_pairs = ExcludedNonePairs::intersection(
             flows
                 .iter()
-                .map(|(delta, _)| &delta.facts.excluded_none_pairs)
+                .map(|path| &path.delta.facts.excluded_none_pairs)
                 .chain(
                     matches!(merge_style, MergeStyle::Loop).then_some(&base.excluded_none_pairs),
                 ),
         );
 
-        let unwritten: Vec<Unwritten> = flows.iter().map(|(_, unwritten)| *unwritten).collect();
-        let deltas = flows.into_iter().map(|(delta, _)| delta.entries).collect();
+        let unwritten: Vec<Unwritten> = flows.iter().map(|path| path.unwritten).collect();
+        let mut more = Vec::new();
+        let deltas = flows
+            .into_iter()
+            .enumerate()
+            .map(|(j, path)| {
+                if !path.more.is_empty() {
+                    more.push((j, path.more));
+                }
+                path.delta.entries
+            })
+            .collect();
         self.merge_names(
             deltas,
+            &more,
             &unwritten,
             &all_termination_keys,
             range,
@@ -6410,11 +8581,13 @@ impl<'a> BindingsBuilder<'a> {
     /// Write the merged entries of the names the paths `deltas` may disagree on into the current
     /// flow, which is the flow at their mark: the names they wrote; for the merge at a loop's
     /// head, also the names whose phi has a key; and for the merge of a loop's `break`s, every
-    /// name. A path that did not write a name holds the entry `unwritten` gives it. The phis find
-    /// their paths' termination keys through the merge's `label`.
+    /// name. A path that did not write a name holds the entry `unwritten` gives it, and a path
+    /// in `more` gives the names there their other values too. The phis find their paths'
+    /// termination keys through the merge's `label`.
     fn merge_names(
         &mut self,
         deltas: Vec<Vec<(NameId, Option<FlowInfo>)>>,
+        more: &[(usize, SmallMap<NameId, Vec<Option<FlowInfo>>>)],
         unwritten: &[Unwritten],
         termination_keys: &[Option<Idx<Key>>],
         range: TextRange,
@@ -6451,20 +8624,63 @@ impl<'a> BindingsBuilder<'a> {
             .merge_table(deltas, &made, all_names);
         for (i, id) in candidates.into_iter().enumerate() {
             let entries = &mut table[i * n_flows..(i + 1) * n_flows];
-            let mut v = self.scopes.current().flow_info_of(id).map(Cow::into_owned);
-            // A scope that reads a name from an enclosing scope without seeding it (a
-            // comprehension, a lambda, a class body) has no entry for it on a path that did not
-            // narrow it, and such a path holds the enclosing value. It joins the paths that
-            // narrowed the name as that value, like them a narrow of it. A read falls through to
-            // the enclosing scope exactly when the name has no entry here and the scope does not
-            // own it: an eager read in a class body falls through even for a name the body binds
-            // later, as `look_up_name_for_read` does.
-            if v.is_none() {
+            let mut v = self.merge_base_entry(id);
+            // The paths' entries of a name whose head phi joins the back edges with an unset value,
+            // for the flow after the loop.
+            let mut after_loop_entries = None;
+            // A name that the path entering an enclosing loop left unset and that the scope binds
+            // only in this loop's body (see `is_nested_unset`).
+            let nested_unset = loop_head.is_some()
+                && closing
+                    .zip(v.as_ref())
+                    .is_some_and(|(closing, entering)| self.is_nested_unset(id, entering, closing));
+            if nested_unset {
+                after_loop_entries = Some(entries.to_vec());
+            }
+            // A name that the path entering a loop left unset is unset at the loop's head on the
+            // first iteration. If no back edge sets it, it stays unset, and a read in the loop that
+            // saw the head's value reads it as unset. Otherwise, if something in the loop read the
+            // head's value, the head's phi joins the back edges with an unset value, which solving
+            // starts from when the phi is part of a cycle.
+            if let Some(head) = loop_head
+                && v.is_none()
+                && let Some(closing) = closing
+                && closing.head_entry_index(id).is_some()
+            {
                 let name = self.scopes.current().flow.name(id).clone();
-                if (self.scopes.in_class_body() || !self.scopes.current_static_contains(&name))
-                    && let Some(idx) = self.enclosing_read_idx(&name)
-                {
-                    v = Some(FlowInfo::new_narrow(idx));
+                let carried = entries.iter().any(|entry| {
+                    entry.as_ref().is_some_and(|info| {
+                        info.as_ref()
+                            .and_then(|info| info.value.as_ref())
+                            .is_some_and(|value| !self.flow_idx_is_head(&name, value.idx, head))
+                    })
+                });
+                let phi = self.scopes.loop_heads[head.0 as usize]
+                    .phis()
+                    .get(&name)
+                    .copied();
+                if !carried {
+                    if let Some(phi) = phi {
+                        let unset = self.unset_read_idx(&name);
+                        self.insert_binding_idx(phi, Binding::Forward(unset));
+                    }
+                    continue;
+                }
+                if phi.is_some() {
+                    let unset = closing
+                        .unset
+                        .expect("a name with a head entry and no entering entry enters unset");
+                    after_loop_entries = Some(entries.to_vec());
+                    v = Some(FlowInfo {
+                        value: Some(FlowValue {
+                            idx: FlowIdx::Key(unset),
+                            style: FlowStyle::Uninitialized,
+                        }),
+                        narrow: None,
+                        narrow_depth: 0,
+                        loop_prior: FlowIdx::Key(unset),
+                        facet_writes: None,
+                    });
                 }
             }
             // A loop's merge leaves alone a name the loop leaves alone: one that every path
@@ -6484,6 +8700,15 @@ impl<'a> BindingsBuilder<'a> {
                     let value = self.flow_idx_key(&name, v.idx());
                     self.insert_binding_idx(phi, Binding::Forward(value));
                 }
+                // A nested loop's paths back to its head carry no value of the name, so the flow
+                // leaving it at its head has it unset (see `is_nested_unset`): its `break`s carry
+                // every value that it has there. The entry keeps the enclosing loop's head value,
+                // so a read that reports the name and then takes it as set leaves the enclosing
+                // loop's back edges with no new value.
+                if nested_unset {
+                    let unset = Self::uninitialized(v.clone());
+                    self.scopes.current_mut().flow.write(id, Some(unset));
+                }
                 continue;
             }
             // The merges of a loop being closed see the flow entering it as the loop does.
@@ -6500,6 +8725,29 @@ impl<'a> BindingsBuilder<'a> {
                     termination_key: termination_keys[j],
                     path: j as u32,
                 });
+                // A path that stands for several states gives the name its other values there.
+                let others = more
+                    .iter()
+                    .filter(|(path, _)| *path == j)
+                    .filter_map(|(_, values)| values.get(&id))
+                    .flatten();
+                for flow_info in others {
+                    branches.push(MergeBranchEntry {
+                        flow_info: flow_info.clone(),
+                        termination_key: termination_keys[j],
+                        path: j as u32,
+                    });
+                }
+            }
+            let n_branches = n_branches + branches.len() - n_flows;
+            // A name that no branch gives an entry is unset after the merge: with no entry if it
+            // had none before, and otherwise with the entry it had, uninitialized.
+            if !merge_style.is_loop() && branches.iter().all(|branch| branch.flow_info.is_none()) {
+                if let Some(base) = base {
+                    let unset = Self::uninitialized(base.clone());
+                    self.scopes.current_mut().flow.write(id, Some(unset));
+                }
+                continue;
             }
             // A name every branch leaves as it was keeps its flow info: a branch merge changes
             // only what some branch changed, even for a name that may be unset.
@@ -6530,6 +8778,62 @@ impl<'a> BindingsBuilder<'a> {
                 promised,
                 loop_head,
             };
+            // The phi of a name that the path entering the loop left unset joins the back edges with
+            // that unset value for the reads and the raise points in the loop. Where the back edges
+            // carry one value, the flow after the loop has it, as when nothing in the loop reads
+            // the head's value, so that what finds an assignment through its value, such as an
+            // empty container's first use, a stored condition or a `TypeVar`'s declaration, finds
+            // it after the loop too.
+            let after_loop = match after_loop_entries {
+                Some(entries) => {
+                    let head = FlowIdx::LoopHead(loop_head.expect("only a loop's head has a phi"));
+                    let mut branches = Vec::with_capacity(entries.len());
+                    for (j, entry) in entries.into_iter().enumerate() {
+                        let mut flow_info = entry.flatten();
+                        // A path whose value is a plain merge with the head's phi among its
+                        // operands carries the merge without the phi, as in the phi.
+                        if let Some(phi) = promised
+                            && let Some(info) = &mut flow_info
+                            && info.narrow.is_none()
+                            && let Some(value) = &mut info.value
+                            && let FlowIdx::Key(key) = value.idx
+                            && let Some(without) = self.back_edge_without_head(&name, key, phi, 0)
+                        {
+                            // A copy with one operand left is that operand after the loop, which
+                            // the copy reaches only on the paths on which the operand does.
+                            let without = without.map(|copy| match self.idx_to_binding(copy) {
+                                Some(Binding::Phi(JoinStyle::SimpleMerge, branches, None))
+                                    if let [only] = &**branches =>
+                                {
+                                    only.value_key
+                                }
+                                _ => copy,
+                            });
+                            value.idx = without.map_or(head, FlowIdx::Key);
+                        }
+                        branches.push(MergeBranchEntry {
+                            flow_info,
+                            termination_key: termination_keys[j],
+                            path: j as u32,
+                        });
+                    }
+                    let carried: SmallSet<FlowIdx> = branches
+                        .iter()
+                        .filter_map(|branch| branch.flow_info.as_ref())
+                        .filter(|info| info.value.as_ref().is_none_or(|value| value.idx != head))
+                        .map(FlowInfo::idx)
+                        .collect();
+                    match carried.len() {
+                        1 => Some(Some(branches)),
+                        // A nested loop's back edges that carry no value leave the name unset at
+                        // the head as far as the flow after the loop goes: its `break`s carry
+                        // every value that it has there.
+                        0 if nested_unset => Some(None),
+                        _ => None,
+                    }
+                }
+                None => None,
+            };
             let merged = self.merged_flow_info(
                 &name,
                 MergeItem {
@@ -6541,6 +8845,48 @@ impl<'a> BindingsBuilder<'a> {
                 n_branches,
                 label,
             );
+            let merged = match after_loop {
+                Some(None) => {
+                    let entering = v
+                        .clone()
+                        .expect("a nested loop's name enters with an entry");
+                    let unset = Self::uninitialized(entering);
+                    self.scopes.current_mut().flow.write(id, Some(unset));
+                    continue;
+                }
+                Some(Some(branches)) => {
+                    let mut after_loop = self.merged_flow_info(
+                        &name,
+                        MergeItem {
+                            base: None,
+                            branches,
+                        },
+                        PhiKey {
+                            range,
+                            promised: None,
+                            loop_head,
+                        },
+                        merge_style,
+                        n_branches,
+                        label,
+                    );
+                    // Whether the name is set after the loop is as the phi has it.
+                    if let Some(value) = &mut after_loop.value
+                        && let Some(phi_value) = &merged.value
+                    {
+                        value.style = phi_value.style.clone();
+                    }
+                    // In a nested loop, the phi also joins the values that the loop left the name
+                    // with on earlier passes of the enclosing loop, so it is not this one value.
+                    if let Some(phi) = promised
+                        && !nested_unset
+                    {
+                        self.scopes.head_phi_values.insert(phi, after_loop.idx());
+                    }
+                    after_loop
+                }
+                None => merged,
+            };
             if !v.as_ref().is_some_and(|v| merged.is_unchanged_from(v)) {
                 self.scopes.current_mut().flow.write(id, Some(merged));
             }
@@ -6568,12 +8914,9 @@ impl<'a> BindingsBuilder<'a> {
 
     /// A name's entry at the head of the loop `closing`, given its entry `v` entering the loop.
     fn entry_at_head<'l>(&self, closing: &'l Loop, id: NameId, v: &FlowInfo) -> Cow<'l, FlowInfo> {
-        match closing
-            .head_entries
-            .binary_search_by_key(&id, |(head_id, _)| *head_id)
-        {
-            Ok(i) => Cow::Borrowed(&closing.head_entries[i].1),
-            Err(_) => {
+        match closing.head_entry_index(id) {
+            Some(i) => Cow::Borrowed(&closing.head_entries[i].1),
+            None => {
                 let scope = self.scopes.current();
                 Cow::Owned(closing.head_entry(
                     v.clone(),
@@ -6643,12 +8986,14 @@ impl<'a> BindingsBuilder<'a> {
                     && (value.idx == FlowIdx::LoopHead(head)
                         || phis.get(name).map(|phi| FlowIdx::Key(*phi)) == Some(value.idx))
                 {
-                    match scope
-                        .flow_info_of(*id)
-                        .and_then(|merged| Some(merged.value.as_ref()?.idx))
-                    {
-                        Some(idx) => value.idx = idx,
-                        None => info.value = None,
+                    match scope.flow_info_of(*id) {
+                        // The merge at the head left the name without an entry: no path gives it
+                        // a value, so this one leaves it unset, whatever it narrowed.
+                        None => return false,
+                        Some(merged) => match merged.value.as_ref() {
+                            Some(merged) => value.idx = merged.idx,
+                            None => info.value = None,
+                        },
                     }
                 }
                 info.value.is_some() || info.narrow.is_some()
@@ -6661,6 +9006,7 @@ impl<'a> BindingsBuilder<'a> {
         // the loop's first keyword.
         self.merge_names(
             deltas,
+            &[],
             &vec![Unwritten::AtMark; n_branches],
             &termination_keys,
             TextRange::at(range.start(), TextSize::of("for")),
@@ -6674,15 +9020,19 @@ impl<'a> BindingsBuilder<'a> {
     /// Set up a loop: open it at the current point of the flow, which becomes the flow entering
     /// it, and give the names the loop mentions their entries at its head, with their phi keys.
     /// Every other name reads its head entry through the loop (see `Scope::seen`) and gets its
-    /// phi key only if something uses it.
+    /// phi key only if something uses it. A name that the loop deletes may be unset at its head
+    /// (see `Loop::deleted`).
     ///
     /// Names in `loop_header_targets` will not get phi keys - this is used for loop
     /// variables that are unconditionally reassigned in `for` loop headers
+    /// Start a loop whose condition test or item fetch on a path back to its head may raise as
+    /// `retest` says.
     pub(crate) fn setup_loop(
         &mut self,
         range: TextRange,
         loop_header_targets: &SmallSet<Name>,
-        mentioned: &SmallSet<Name>,
+        names: &LoopNames,
+        retest: Retest,
     ) {
         let finally_depth = self.scopes.finally_depth();
         let head = self.scopes.new_loop_head(range);
@@ -6692,31 +9042,121 @@ impl<'a> BindingsBuilder<'a> {
         let base = scope.flow.facts.clone();
         // Sequential facts do not establish invariants across loop backedges.
         scope.flow.facts.excluded_none_pairs = ExcludedNonePairs::default();
-        let entering: Vec<(NameId, FlowInfo)> = mentioned
+        let entering: Vec<(NameId, FlowInfo)> = names
+            .mentioned
             .iter()
             .filter_map(|name| {
                 let id = scope.flow.id(Hashed::new(name))?;
                 Some((id, scope.flow_info_of(id)?.into_owned()))
             })
             .collect();
+        // A local that the path entering the loop left unset may be set at the loop's head if the
+        // loop's test or body binds it: the back edges may carry a value of it to the next
+        // iteration, while the first iteration has it unset. A local that the loop does not bind
+        // stays unset at the head, since no back edge carries a value of it (see
+        // `LoopNames::bound`). A class body reads such a name from the enclosing scopes.
+        let is_class = matches!(scope.kind, ScopeKind::Class(_));
+        let is_local = |name: &Name| {
+            !is_class
+                && scope.stat.0.get(name).is_some_and(|info| {
+                    matches!(
+                        info.style,
+                        StaticStyle::Anywhere(_) | StaticStyle::SingleDef(_)
+                    )
+                })
+        };
+        let may_set = |name: &Name| is_local(name) && names.bound.contains(name);
+        // A name deleted, or only declared, before the loop has an entry that leaves it unset.
+        let deleted_entering: SmallSet<NameId> = entering
+            .iter()
+            .filter(|(id, info)| {
+                info.value
+                    .as_ref()
+                    .is_some_and(|value| matches!(value.style, FlowStyle::Uninitialized))
+                    && may_set(scope.flow.name(*id))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        // A name only declared before the loop, which the loop binds, is not bound yet where the
+        // loop's head leaves it unset (see `Scope::is_only_declared`), whether it is a local or a
+        // name that a `global` or `nonlocal` declaration captures. Only a declaration, or the head
+        // of an enclosing loop that one entered, makes a name only declared.
+        let any_declared = !scope.declarations.is_empty()
+            || scope
+                .loops
+                .iter()
+                .any(|open| !open.declared_entering.is_empty());
+        let declared_entering: SmallSet<NameId> = entering
+            .iter()
+            .filter(|(id, info)| {
+                any_declared
+                    && !is_class
+                    && names.bound.contains(scope.flow.name(*id))
+                    && scope.is_only_declared(*id, info)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        let unset: Vec<(Name, bool)> = names
+            .mentioned
+            .iter()
+            .filter(|name| {
+                scope
+                    .flow
+                    .id(Hashed::new(name))
+                    .is_none_or(|id| scope.flow_info_of(id).is_none())
+                    && is_local(name)
+            })
+            .map(|name| (name.clone(), may_set(name)))
+            .collect();
+        let unset_entering: Vec<(NameId, bool)> = unset
+            .iter()
+            .map(|(name, bound)| (scope.flow.intern(Hashed::new(name)), *bound))
+            .collect();
+        let deleted: Vec<Name> = entering
+            .iter()
+            .filter(|(id, info)| {
+                names.deleted.contains(scope.flow.name(*id))
+                    && info.initialized() != InitializationStatus::Uninitialized
+            })
+            .map(|(id, _)| scope.flow.name(*id).clone())
+            .collect();
+        let deleted = deleted
+            .into_iter()
+            .map(|name| {
+                let key = self.idx_for_promise(Key::LoopDeletion(Box::new((name.clone(), range))));
+                (name, (self.scopes.unset_nodes.push_start(vec![key]), key))
+            })
+            .collect();
+        let scope = self.scopes.current_mut();
         let mark = scope.flow.mark();
+        let first_raise_point = scope.flow.raise_point_count();
         scope.loops.push(Loop {
             mark,
             base,
             head,
             range,
+            body_end: range.end(),
             header_targets: loop_header_targets.clone(),
+            deleted,
             exits: Vec::new(),
             head_entries: Vec::new(),
             test_exit: Vec::new(),
             test_exit_narrows: NarrowOps::new(),
             test_exit_pairs: ExcludedNonePairs::default(),
+            test_exit_checked: Vec::new(),
             test_start: None,
             finally_depth,
             finally_exits_depth,
             carried_phis: SmallSet::new(),
             carried_reads: SmallSet::new(),
             back_edge_writes: SmallSet::new(),
+            unset: None,
+            declared_entering,
+            first_raise_point,
+            retest,
+            raise_regions_depth: scope.raise_regions.len(),
+            head_values: SmallMap::new(),
+            with_depth: scope.with_blocks.len(),
         });
         scope.set_loop_floor();
         let mut phis = SmallSet::new();
@@ -6749,9 +9189,31 @@ impl<'a> BindingsBuilder<'a> {
             };
             let scope = self.scopes.current_mut();
             let new_loop = scope.loops.last_mut().expect("the loop is open");
-            let entry = new_loop.head_entry(info, name, &scope.stat, value);
+            let mut entry = new_loop.head_entry(info, name, &scope.stat, value);
+            // The back edges may carry a value of a name deleted before the loop, so it may be
+            // set at the head.
+            if deleted_entering.contains(&id)
+                && let Some(value) = &mut entry.value
+                && matches!(value.style, FlowStyle::Uninitialized)
+            {
+                value.style = FlowStyle::PossiblyUninitialized;
+            }
             new_loop.head_entries.push((id, entry.clone()));
             scope.flow.write(id, Some(entry));
+        }
+        if !unset_entering.is_empty() {
+            let unset = self.insert_binding(
+                Key::LoopUnset(range),
+                Binding::Phi(JoinStyle::SimpleMerge, Box::new([]), None),
+            );
+            let scope = self.scopes.current_mut();
+            let new_loop = scope.loops.last_mut().expect("the loop is open");
+            new_loop.unset = Some(unset);
+            for (id, bound) in unset_entering {
+                let entry = FlowInfo::unset_at_head(FlowIdx::LoopHead(head), unset, bound);
+                new_loop.head_entries.push((id, entry.clone()));
+                scope.flow.write(id, Some(entry));
+            }
         }
         let new_loop = self
             .scopes
@@ -6763,6 +9225,82 @@ impl<'a> BindingsBuilder<'a> {
         new_loop.head_entries.sort_unstable_by_key(|(id, _)| *id);
     }
 
+    /// Bind `key`, the termination of the paths through a loop's body that delete `name` and go
+    /// on to the next iteration by `back_edges`, where `node` is the merge at the loop's head at
+    /// which the name becomes unset on those paths (see `Loop::deleted`).
+    fn bind_loop_deletion<'d>(
+        &mut self,
+        key: Idx<Key>,
+        node: UnsetNodeId,
+        name: &Name,
+        back_edges: impl Iterator<Item = &'d Delta>,
+    ) {
+        let id = self.scopes.current().flow.id(Hashed::new(name));
+        // The keys that decide whether the name is unset where each back edge reaches the head:
+        // the back edge's termination key, or `None` if it has none, where it leaves the name
+        // unset; and where it leaves the name unset only on paths through earlier merges, the
+        // keys of the latest of those merges, which leaves out the conditions of the earlier ones.
+        let mut keys = Some(SmallSet::new());
+        for delta in back_edges {
+            if delta.facts.has_terminated || delta.facts.is_definitely_unreachable {
+                continue;
+            }
+            for (_, info) in delta.entries.iter().filter(|(entry, _)| Some(*entry) == id) {
+                match info.as_ref().map(|info| info.initialized()) {
+                    Some(InitializationStatus::Initialized) => {}
+                    // A path that carries the name unset from the head through the body deletes
+                    // nothing on its way.
+                    Some(InitializationStatus::Deferred(nodes)) => {
+                        if let Some(keys) = &mut keys {
+                            for previous in nodes.into_iter().filter(|previous| *previous != node) {
+                                keys.extend(
+                                    self.scopes.unset_nodes.get(previous).keys.iter().copied(),
+                                );
+                            }
+                        }
+                    }
+                    Some(
+                        InitializationStatus::PossiblyUninitialized
+                        | InitializationStatus::Uninitialized,
+                    )
+                    | None => match (&mut keys, delta.facts.last_stmt_expr) {
+                        (Some(keys), Some(key)) => {
+                            keys.insert(key);
+                        }
+                        // A path that does not end in a statement that may have type `Never`
+                        // deletes the name whenever it runs.
+                        _ => keys = None,
+                    },
+                }
+            }
+        }
+        let binding = match keys {
+            None => Binding::None,
+            Some(keys) if keys.is_empty() => {
+                Binding::Phi(JoinStyle::SimpleMerge, Box::new([]), None)
+            }
+            Some(keys) if keys.len() == 1 => Binding::Forward(*keys.first().unwrap()),
+            Some(keys) => {
+                // Each key is also its own termination key, so the join drops every path that
+                // solves to `Never`.
+                let label = self.new_label(keys.iter().map(|key| Some(*key)).collect());
+                let branches = keys
+                    .into_iter()
+                    .enumerate()
+                    .map(|(path, key)| BranchInfo {
+                        value_key: key,
+                        reach: Some(LabelPath {
+                            label,
+                            path: path as u32,
+                        }),
+                    })
+                    .collect();
+                Binding::Phi(JoinStyle::SimpleMerge, branches, None)
+            }
+        };
+        self.insert_binding_idx(key, binding);
+    }
+
     pub(crate) fn teardown_loop(
         &mut self,
         range: TextRange,
@@ -6771,11 +9309,17 @@ impl<'a> BindingsBuilder<'a> {
         is_while_true: bool,
         loop_definitely_runs: bool,
     ) {
+        // The end of the body goes back to the loop's head.
+        self.scopes.record_retest();
         let loop_raises = self.scopes.terminated_by_raise();
         let mut finished = self.scopes.finish_loop();
+        finished.body_end = orelse
+            .first()
+            .map_or(range.end(), |stmt| stmt.range().start());
         let test_exit = mem::take(&mut finished.test_exit);
         let test_exit_narrows = mem::take(&mut finished.test_exit_narrows);
         let test_exit_pairs = mem::take(&mut finished.test_exit_pairs);
+        let test_exit_checked = mem::take(&mut finished.test_exit_checked);
         let scope = self.scopes.current_mut();
         let body = Delta {
             entries: scope.flow.take_since(finished.mark),
@@ -6787,11 +9331,23 @@ impl<'a> BindingsBuilder<'a> {
                 LoopExit::Break => Either::Left(delta),
                 LoopExit::Continue => Either::Right(delta),
             });
+        // Only the paths that go back to the head carry a value there: a body that ended in a
+        // `return`, a `raise` or a `break` does not.
+        finished.head_values = self.head_values(
+            &finished,
+            continues
+                .iter()
+                .chain([&body])
+                .filter(|delta| !delta.facts.has_terminated),
+        );
         finished.back_edge_writes = continues
             .iter()
             .chain([&body])
             .flat_map(|delta| delta.entries.iter().map(|(id, _)| *id))
             .collect();
+        for (name, (node, key)) in &finished.deleted {
+            self.bind_loop_deletion(*key, *node, name, continues.iter().chain([&body]));
+        }
         // A `break` leaves with the head's values of the names a back edge writes, which the
         // merge at the head binds only for the phis something has used; the others need theirs
         // too. So does a flow that left the loop for a `finally` body outside it.
@@ -6803,9 +9359,35 @@ impl<'a> BindingsBuilder<'a> {
             .iter_mut()
             .flat_map(|exits| exits.exits.iter_mut())
         {
-            self.key_head_values(&mut exit.delta.entries, finished.head);
+            self.key_head_values(
+                &mut exit.delta.entries,
+                finished.head,
+                &finished.head_values,
+            );
         }
         self.scopes.current_mut().finally_exits = finally_exits;
+        // So does an exception raised in the loop, for a `try` statement outside it.
+        let mut deltas: Vec<_> = self
+            .scopes
+            .current_mut()
+            .flow
+            .raise_points_from_mut(finished.first_raise_point)
+            .iter_mut()
+            .map(|point| mem::take(&mut point.delta))
+            .collect();
+        for delta in &mut deltas {
+            self.key_head_values(delta, finished.head, &finished.head_values);
+        }
+        for (point, delta) in self
+            .scopes
+            .current_mut()
+            .flow
+            .raise_points_from_mut(finished.first_raise_point)
+            .iter_mut()
+            .zip(deltas)
+        {
+            point.delta = delta;
+        }
         // We associate a range to the non-`break` exits from the loop; it doesn't matter much what
         // it is as long as it's different from the loop's range.
         let other_range = TextRange::new(range.start(), range.start());
@@ -6829,7 +9411,7 @@ impl<'a> BindingsBuilder<'a> {
         let paths = continues
             .into_iter()
             .chain([body])
-            .map(|delta| (delta, Unwritten::AtHead))
+            .map(|delta| MergePath::new(delta, Unwritten::AtHead))
             .collect();
         self.merge_flow(
             finished.base.clone(),
@@ -6839,6 +9421,39 @@ impl<'a> BindingsBuilder<'a> {
             Some(&finished),
         );
         self.merge_back_edges(finished.head, back_edges, range);
+        // The raise points in the loop and the flows that left it for a `finally` body outside it
+        // hold the value at the head of a name whose head phi turned out to be one value, as the
+        // flow after the loop does.
+        let head_phi_values = mem::take(&mut self.scopes.head_phi_values);
+        let mut deltas: Vec<_> = self
+            .scopes
+            .current_mut()
+            .flow
+            .raise_points_from_mut(finished.first_raise_point)
+            .iter_mut()
+            .map(|point| mem::take(&mut point.delta))
+            .collect();
+        for delta in &mut deltas {
+            self.resolve_head_phis(delta, &head_phi_values);
+        }
+        for (point, delta) in self
+            .scopes
+            .current_mut()
+            .flow
+            .raise_points_from_mut(finished.first_raise_point)
+            .iter_mut()
+            .zip(deltas)
+        {
+            point.delta = delta;
+        }
+        let mut finally_exits = mem::take(&mut self.scopes.current_mut().finally_exits);
+        for exit in finally_exits[..finished.finally_exits_depth]
+            .iter_mut()
+            .flat_map(|exits| exits.exits.iter_mut())
+        {
+            self.resolve_head_phis(&mut exit.delta.entries, &head_phi_values);
+        }
+        self.scopes.current_mut().finally_exits = finally_exits;
         // When control falls off the end of a loop (either the `while` test is false or the loop
         // finishes), we're at the loopback flow followed by the test's false path.
         let scope = self.scopes.current_mut();
@@ -6862,6 +9477,9 @@ impl<'a> BindingsBuilder<'a> {
             .facts
             .excluded_none_pairs
             .insert_all(test_exit_pairs);
+        for name in &test_exit_checked {
+            self.scopes.assume_initialized(name);
+        }
         self.bind_narrow_ops(&test_exit_narrows, NarrowUseLocation::Span(other_range));
         self.stmts(orelse, parent);
         // Exiting from a break skips past any `else`, so we merge them after, and the
@@ -6881,19 +9499,41 @@ impl<'a> BindingsBuilder<'a> {
         if !breaks.is_empty() {
             // The `break` merge's base is the flow entering the loop, at the loop's mark.
             let scope = self.scopes.current_mut();
-            let fall_off = Delta {
+            let mut fall_off = Delta {
                 entries: scope.flow.take_since(finished.mark),
                 facts: mem::take(&mut scope.flow.facts),
             };
-            scope.flow.release(finished.mark);
-            let mut paths: Vec<(Delta, Unwritten)> = breaks
+            // A nested loop leaves at its head a name that its paths back to the head carry no
+            // value of unset (see `is_nested_unset`). Where a `break` carries one, the path that
+            // falls off the loop adds no value: the `break`s carry every value that the name has.
+            for (id, entry) in &mut fall_off.entries {
+                if let Some(info) = entry
+                    && let Some(value) = &info.value
+                    && matches!(value.style, FlowStyle::Uninitialized)
+                    && breaks.iter().any(|delta| {
+                        !delta.facts.has_terminated
+                            && !delta.facts.is_definitely_unreachable
+                            && delta
+                                .entries
+                                .iter()
+                                .any(|(written, info)| written == id && info.is_some())
+                    })
+                    && let Some(entering) = self.scopes.current().flow_info_of(*id)
+                    && entering.value.as_ref().map(|value| value.idx) == Some(value.idx)
+                    && self.is_nested_unset(*id, &entering, &finished)
+                {
+                    *entry = None;
+                }
+            }
+            self.scopes.current_mut().flow.release(finished.mark);
+            let mut paths: Vec<MergePath> = breaks
                 .into_iter()
-                .map(|delta| (delta, Unwritten::AtHeadKeyed))
+                .map(|delta| MergePath::new(delta, Unwritten::AtHeadKeyed))
                 .collect();
             let style = if is_while_true {
                 MergeStyle::Exclusive
             } else {
-                paths.push((fall_off, Unwritten::AtMark));
+                paths.push(MergePath::new(fall_off, Unwritten::AtMark));
                 MergeStyle::Inclusive
             };
             let base = mem::take(&mut finished.base);
@@ -6903,9 +9543,32 @@ impl<'a> BindingsBuilder<'a> {
         self.scopes.loop_heads[finished.head.0 as usize].phis = None;
     }
 
+    /// A name's entry in the flow at a merge's mark, which a path that did not write the name
+    /// still holds. A scope that reads a name from an enclosing scope without seeding it (a
+    /// comprehension, a lambda, a class body, or a function reading a global) has no entry for it
+    /// on a path that did not narrow it, and such a path holds the enclosing value. It joins the
+    /// paths that narrowed the name as that value, like them a narrow of it. A read falls through
+    /// to the enclosing scope exactly when the name has no entry here and the scope does not own
+    /// it: an eager read in a class body falls through even for a name the body binds later, as
+    /// `look_up_name_for_read` does.
+    fn merge_base_entry(&mut self, id: NameId) -> Option<FlowInfo> {
+        if let Some(info) = self.scopes.current().flow_info_of(id) {
+            return Some(info.into_owned());
+        }
+        let name = self.scopes.current().flow.name(id).clone();
+        if self.scopes.in_class_body() || !self.scopes.current_static_contains(&name) {
+            self.enclosing_read_idx(&name).map(FlowInfo::new_narrow)
+        } else {
+            None
+        }
+    }
+
     /// Make the head's key for every name a `break` leaves with the head's value, and put it in
     /// place of that value in the `break`s' deltas. A `break` that did not write a name leaves
     /// with the name's head entry, whose value is the head's only if a back edge writes the name.
+    /// The keys are made before the merge at the head, which binds every key made by then, so
+    /// they cover each name the merge of the `break`s finds, including a name read from an
+    /// enclosing scope.
     fn make_break_keys(&mut self, closing: &Loop, breaks: &mut [Delta]) {
         let head = FlowIdx::LoopHead(closing.head);
         let mut in_breaks: SmallMap<NameId, usize> = SmallMap::new();
@@ -6913,10 +9576,28 @@ impl<'a> BindingsBuilder<'a> {
             for (id, _) in &delta.entries {
                 *in_breaks.entry(*id).or_insert(0) += 1;
             }
-            self.key_head_values(&mut delta.entries, closing.head);
+            self.key_head_values(&mut delta.entries, closing.head, &closing.head_values);
+            // A nested loop's `break` that has not written a name since the head (see
+            // `is_nested_unset`) has no entry for it: the loop's other paths carry every value
+            // that the head has.
+            for (id, entry) in &mut delta.entries {
+                if let Some(info) = entry
+                    && info.narrow.is_none()
+                    && let Some(i) = closing.head_entry_index(*id)
+                    && info.value.as_ref().map(|value| value.idx)
+                        == closing.head_entries[i]
+                            .1
+                            .value
+                            .as_ref()
+                            .map(|value| value.idx)
+                    && let Some(entering) = self.scopes.current().flow_info_of(*id)
+                    && self.is_nested_unset(*id, &entering, closing)
+                {
+                    *entry = None;
+                }
+            }
         }
         let n_breaks = breaks.len();
-        let scope = self.scopes.current();
         let mut ids: Vec<NameId> = closing
             .back_edge_writes
             .iter()
@@ -6924,22 +9605,21 @@ impl<'a> BindingsBuilder<'a> {
             .filter(|id| in_breaks.get(id).is_none_or(|n| *n < n_breaks))
             .collect();
         ids.sort_unstable();
-        let names: Vec<Name> = ids
-            .into_iter()
-            .filter_map(|id| {
-                let info = scope.flow_info_of(id)?.into_owned();
-                let name = scope.flow.name(id);
-                let entry = closing.head_entry(info, name, &scope.stat, head);
-                (entry.value.as_ref().is_some_and(|value| value.idx == head)
-                    || entry
-                        .narrow
-                        .as_ref()
-                        .is_some_and(|narrow| narrow.idx == head))
-                .then(|| name.clone())
-            })
-            .collect();
-        for name in names {
-            self.flow_idx_key(&name, head);
+        for id in ids {
+            let Some(info) = self.merge_base_entry(id) else {
+                continue;
+            };
+            let scope = self.scopes.current();
+            let name = scope.flow.name(id).clone();
+            let entry = closing.head_entry(info, &name, &scope.stat, head);
+            if entry.value.as_ref().is_some_and(|value| value.idx == head)
+                || entry
+                    .narrow
+                    .as_ref()
+                    .is_some_and(|narrow| narrow.idx == head)
+            {
+                self.flow_idx_key(&name, head);
+            }
         }
     }
 
@@ -7100,7 +9780,7 @@ impl<'a> BindingsBuilder<'a> {
             flow.release(fork.mark);
             let branches = branches
                 .into_iter()
-                .map(|delta| (delta, Unwritten::AtMark))
+                .map(|delta| MergePath::new(delta, Unwritten::AtMark))
                 .collect();
             self.merge_flow(fork.base, branches, fork.range, MergeStyle::Inclusive, None);
         } else {
@@ -7113,10 +9793,33 @@ impl<'a> BindingsBuilder<'a> {
             flow.release(fork.mark);
             let branches = branches
                 .into_iter()
-                .map(|delta| (delta, Unwritten::AtMark))
+                .map(|delta| MergePath::new(delta, Unwritten::AtMark))
                 .collect();
             self.merge_flow(fork.base, branches, fork.range, MergeStyle::Exclusive, None);
         }
+    }
+
+    /// The state the `except` clauses of the innermost `try` statement with raise points start
+    /// from: the join of the states where its body may raise, keyed by `range`, as a delta from
+    /// the start of the statement's fork, where the current flow is.
+    pub(crate) fn join_raise_points_for_handlers(&mut self, range: TextRange) -> HandlerStart {
+        let Some(values) = self.scopes.raise_values(RaisesOf::Handlers) else {
+            return HandlerStart(None);
+        };
+        let base = values.facts.clone();
+        let paths = vec![values.into_paths(&[]).into_merge_path()];
+        self.merge_flow(base, paths, range, MergeStyle::Exclusive, None);
+        let scope = self.scopes.current_mut();
+        let mark = scope
+            .forks
+            .last()
+            .expect("the fork of the `try` statement is open")
+            .mark;
+        let entries = scope.flow.take_since(mark);
+        HandlerStart(Some(Delta {
+            entries,
+            facts: mem::take(&mut scope.flow.facts),
+        }))
     }
 
     /// Finish an exhaustive fork (one that does not include the base flow),
@@ -7129,16 +9832,20 @@ impl<'a> BindingsBuilder<'a> {
     }
 
     /// Finish the exhaustive fork of a `try` statement with a `finally` body, then merge the
-    /// flows that left the statement early into the result, because the `finally` body runs on
-    /// them too. Return `None` if no flow left early.
-    pub(crate) fn finish_try_fork_with_finally(&mut self) -> Option<FinallyStart> {
+    /// flows that left the statement early and the states where it may raise, `raises`, into the
+    /// result, because the `finally` body runs on them too. Return `None` if no flow left early
+    /// and nothing may raise.
+    pub(crate) fn finish_try_fork_with_finally(
+        &mut self,
+        FinallyRaises(raises): FinallyRaises,
+    ) -> Option<FinallyStart> {
         let FinallyExits { mark, exits, .. } = self
             .scopes
             .current_mut()
             .finally_exits
             .pop()
             .expect("`finish_try_fork_with_finally` must match `enter_try_with_finally`");
-        if exits.is_empty() {
+        if exits.is_empty() && raises.is_none() {
             self.finish_exhaustive_fork();
             self.scopes.current_mut().flow.release(mark);
             return None;
@@ -7154,27 +9861,41 @@ impl<'a> BindingsBuilder<'a> {
         let range = TextRange::empty(fork.range.start());
         self.finish_exhaustive_fork();
         // The merge's base is the flow at the start of the statement, and its paths are the
-        // exits and the flow that reached the end of the statement.
+        // exits, the states where the statement may raise, and the flow that reached the end of
+        // the statement. Nothing writes the flow between the statement's mark and its fork's, so
+        // the paths from the fork's mark start from the statement's too.
         let flow = &mut self.scopes.current_mut().flow;
         let normal = Delta {
             entries: flow.take_since(mark),
             facts: mem::take(&mut flow.facts),
         };
-        // The exits are needed again only to record them for an enclosing statement.
-        let (mut paths, exits): (Vec<Delta>, Vec<FinallyExit>) =
-            if self.scopes.current().finally_exits.is_empty() {
-                (
-                    exits.into_iter().map(|exit| exit.delta).collect(),
-                    Vec::new(),
-                )
-            } else {
-                (exits.iter().map(|exit| exit.delta.clone()).collect(), exits)
-            };
-        paths.push(normal.clone());
-        let paths = paths
-            .into_iter()
-            .map(|delta| (delta, Unwritten::AtMark))
+        // The body raises again from its end in the states where the statement raised, and in
+        // those of its `raise` statements.
+        let mut raise_points = None;
+        let raised: Vec<Delta> = exits
+            .iter()
+            .filter(|exit| matches!(exit.jump, Jump::Raise))
+            .map(|exit| exit.delta.clone())
             .collect();
+        // The exits continue from the end of the `finally` body.
+        let mut paths: Vec<MergePath> = exits
+            .iter()
+            .map(|exit| MergePath::new(exit.delta.clone(), Unwritten::AtMark))
+            .collect();
+        if let Some(raises) = raises {
+            // The body raises again in the states where an exception entered it, as an `except`
+            // clause sees them: a name that only assumed points leave unset stays unset there,
+            // though the other paths into the body set it.
+            raise_points = Some(raises.clone().into_paths(&[]));
+            let others: Vec<&Delta> = paths
+                .iter()
+                .map(|path| &path.delta)
+                .chain([&normal])
+                .collect();
+            let raises = raises.into_paths(&others).into_merge_path();
+            paths.push(raises);
+        }
+        paths.push(MergePath::new(normal.clone(), Unwritten::AtMark));
         self.merge_flow(base, paths, range, MergeStyle::Inclusive, None);
         let flow = &mut self.scopes.current_mut().flow;
         Some(FinallyStart {
@@ -7183,7 +9904,83 @@ impl<'a> BindingsBuilder<'a> {
             start_facts: flow.facts.clone(),
             normal,
             exits,
+            raised,
+            raise_points,
         })
+    }
+
+    /// Run `record` on the path `delta` from the start of a `try` statement, where the current
+    /// flow is, as it leaves the statement's `finally` body, which `changed` some values: the
+    /// path takes them as the code after the statement does (see `take_finally_changes`). The
+    /// path is the `path`-th that leaves the body early.
+    fn after_finally(
+        &mut self,
+        delta: Delta,
+        changed: &[(NameId, FlowInfo)],
+        writes: &FinallyWrites,
+        range: TextRange,
+        path: u32,
+        record: impl FnOnce(&mut Scopes),
+    ) {
+        let checkpoint = self.scopes.checkpoint();
+        let scope = self.scopes.current_mut();
+        for (id, info) in delta.entries {
+            scope.flow.write(id, info);
+        }
+        scope.flow.facts = delta.facts;
+        let cleared = self.take_finally_changes(changed, writes, range, path);
+        for (name, idx) in cleared {
+            self.scopes
+                .write_facet_in_current_flow(Hashed::new(&name), idx);
+        }
+        record(&mut self.scopes);
+        self.scopes.restore(checkpoint);
+    }
+
+    /// Give the current flow, a path that leaves the `finally` body of the `try` statement at
+    /// `range`, the values that the body `changed`: the entries at the body's end of the names it
+    /// assigns. A name whose attributes or items it assigns keeps the path's own value, whose
+    /// narrows of those attributes or items it forgets, and the returned bindings, one per name,
+    /// write them, once the path's facts are in place. The path is the `path`-th through the body,
+    /// counting the one that reached the end of the statement first.
+    fn take_finally_changes(
+        &mut self,
+        changed: &[(NameId, FlowInfo)],
+        writes: &FinallyWrites,
+        range: TextRange,
+        path: u32,
+    ) -> Vec<(Name, Idx<Key>)> {
+        let mut cleared = Vec::new();
+        for (id, end_info) in changed {
+            let name = self.scopes.current().flow.name(*id).clone();
+            if writes.names.contains(&name) {
+                self.scopes
+                    .current_mut()
+                    .flow
+                    .write(*id, Some(end_info.clone()));
+            } else if let Some(own_idx) = self
+                .scopes
+                .current()
+                .flow_info_of(*id)
+                .map(|info| info.idx())
+            {
+                let attributes = writes.facets.get(&name).expect(
+                    "a changed name that the `finally` body does not assign has facet writes",
+                );
+                let own_idx = self.flow_idx_key(&name, own_idx);
+                let idx = self.insert_binding(
+                    Key::FinallyFacets(Box::new((name.clone(), range, path))),
+                    Binding::ClearFacets(Box::new((
+                        own_idx,
+                        attributes
+                            .as_ref()
+                            .map(|attributes| attributes.iter().cloned().collect()),
+                    ))),
+                );
+                cleared.push((name, idx));
+            }
+        }
+        cleared
     }
 
     /// Finish a `finally` body that also ran on flows that left its `try` statement early.
@@ -7200,6 +9997,8 @@ impl<'a> BindingsBuilder<'a> {
             start_facts,
             normal,
             exits,
+            raised,
+            raise_points,
         }: FinallyStart,
         writes: &FinallyWrites,
         range: TextRange,
@@ -7237,22 +10036,61 @@ impl<'a> BindingsBuilder<'a> {
         flow.release(start);
         flow.roll_back(mark);
         if !end.has_terminated && !end.is_definitely_unreachable {
-            for FinallyExit {
-                stays_inside,
-                is_raise,
-                delta,
-            } in exits
-            {
+            let mut path = 0;
+            for FinallyExit { jump, delta } in exits {
+                path += 1;
+                self.after_finally(delta, &changed, writes, range, path, |scopes| {
+                    scopes.unwind(jump)
+                });
+            }
+            // An exception that ran the body raises again from its end, in the state it leaves,
+            // for an enclosing `try` statement to see.
+            for delta in raised {
+                path += 1;
+                self.after_finally(delta, &changed, writes, range, path, |scopes| {
+                    scopes.raise_point(Op::Reraise)
+                });
+            }
+            // The states where the statement may raise share their facts, so each raises again
+            // from where the one before left the flow, writing only the names it gives another
+            // value, and those whose attributes or items the body assigns, which take the state's
+            // own value (see `take_finally_changes`).
+            if let Some(states) = raise_points {
                 let checkpoint = self.scopes.checkpoint();
-                let scope = self.scopes.current_mut();
-                for (id, info) in delta.entries {
-                    scope.flow.write(id, info);
+                let flow = &mut self.scopes.current_mut().flow;
+                flow.facts = states.facts;
+                let mut by_count: Vec<&(NameId, Vec<Option<FlowInfo>>)> =
+                    states.names.iter().collect();
+                by_count.sort_by_key(|(_, infos)| Reverse(infos.len()));
+                let refaceted: Vec<(NameId, Vec<Option<FlowInfo>>)> = writes
+                    .facets
+                    .keys()
+                    .filter_map(|name| {
+                        let id = flow.id(Hashed::new(name))?;
+                        let infos = match states.names.iter().find(|(written, _)| *written == id) {
+                            Some((_, infos)) => infos.clone(),
+                            None => vec![flow.get(id).map(|(info, _)| info.clone())],
+                        };
+                        Some((id, infos))
+                    })
+                    .collect();
+                let width = by_count.first().map_or(1, |(_, infos)| infos.len());
+                for k in 0..width {
+                    path += 1;
+                    let flow = &mut self.scopes.current_mut().flow;
+                    for (id, infos) in by_count.iter().take_while(|(_, infos)| infos.len() > k) {
+                        flow.write(*id, infos[k].clone());
+                    }
+                    for (id, infos) in &refaceted {
+                        flow.write(*id, infos[k.min(infos.len() - 1)].clone());
+                    }
+                    let cleared = self.take_finally_changes(&changed, writes, range, path);
+                    for (name, idx) in cleared {
+                        self.scopes
+                            .write_facet_in_current_flow(Hashed::new(&name), idx);
+                    }
+                    self.scopes.raise_point(Op::Reraise);
                 }
-                for (id, info) in &changed {
-                    scope.flow.write(*id, Some(info.clone()));
-                }
-                scope.flow.facts = delta.facts;
-                scope.record_finally_exit(stays_inside, is_raise);
                 self.scopes.restore(checkpoint);
             }
         }
@@ -7260,33 +10098,7 @@ impl<'a> BindingsBuilder<'a> {
         for (id, info) in normal.entries {
             flow.write(id, info);
         }
-        let mut cleared = Vec::new();
-        for (id, end_info) in changed {
-            let name = self.scopes.current().flow.name(id).clone();
-            if writes.names.contains(&name) {
-                self.scopes.current_mut().flow.write(id, Some(end_info));
-            } else if let Some(normal_idx) = self
-                .scopes
-                .current()
-                .flow_info_of(id)
-                .map(|info| info.idx())
-            {
-                let attributes = writes.facets.get(&name).expect(
-                    "a changed name that the `finally` body does not assign has facet writes",
-                );
-                let normal_idx = self.flow_idx_key(&name, normal_idx);
-                let idx = self.insert_binding(
-                    Key::FinallyFacets(Box::new((name.clone(), range))),
-                    Binding::ClearFacets(Box::new((
-                        normal_idx,
-                        attributes
-                            .as_ref()
-                            .map(|attributes| attributes.iter().cloned().collect()),
-                    ))),
-                );
-                cleared.push((name, idx));
-            }
-        }
+        let cleared = self.take_finally_changes(&changed, writes, range, 0);
         let mut instance_attribute_initialization = normal.facts.instance_attribute_initialization;
         for (name, status) in end.instance_attribute_initialization {
             if start_facts.instance_attribute_initialization.get(&name) != Some(&status) {
@@ -7337,10 +10149,11 @@ impl<'a> BindingsBuilder<'a> {
         self.finish_exhaustive_fork();
     }
 
-    /// Bind `test` on the current path, and return the paths on which it is true and false, for
-    /// the construct to continue on. A single test's own reads and writes, which both of its paths
-    /// share, stay on the current path. A boolean operation's operands are bound as tests from the
-    /// paths on which evaluation reaches them, and the current path is back where it started.
+    /// Bind `test` on the current path, with the raise points of evaluating it and testing its
+    /// truth, and return the paths on which it is true and false, for the construct to continue
+    /// on. A single test's own reads and writes, which both of its paths share, stay on the
+    /// current path. A boolean operation's operands are bound as tests from the paths on which
+    /// evaluation reaches them, and the current path is back where it started.
     pub(crate) fn bind_test(&mut self, test: &mut Expr, usage: &mut Usage) -> BoundTest {
         match test {
             // A negation's paths are its operand's, swapped.
@@ -7360,7 +10173,7 @@ impl<'a> BindingsBuilder<'a> {
             }
             Expr::BoolOp(_) => {
                 let start = self.start_test();
-                let (mut false_path, _) = self.bind_test_from(test, usage, &start);
+                let (mut false_path, _) = self.bind_test_from(test, usage, &start, true);
                 let mut true_path = self.scopes.current_mut().take_path(&start);
                 let checked = self.finish_test(start);
                 let scope = self.scopes.current();
@@ -7375,6 +10188,9 @@ impl<'a> BindingsBuilder<'a> {
             }
             _ => {
                 self.ensure_expr(test, usage);
+                if self.scopes.in_raise_region() && raise_flags(test).truth_test {
+                    self.scopes.raise_point(Op::TruthTest);
+                }
                 let ops = NarrowOps::from_expr(self, Some(test));
                 BoundTest {
                     false_path: TestPath(PathChange::Narrows(ops.negate())),
@@ -7402,8 +10218,9 @@ impl<'a> BindingsBuilder<'a> {
         }
     }
 
-    /// Start binding a boolean operation at the current point of the flow.
-    fn start_test(&mut self) -> TestStart {
+    /// Start binding a test with several paths through it, such as a boolean operation, at the
+    /// current point of the flow.
+    pub(crate) fn start_test(&mut self) -> TestStart {
         self.checked_reads.push(Vec::new());
         let flow = &mut self.scopes.current_mut().flow;
         let last_stmt_expr = flow.facts.last_stmt_expr.take();
@@ -7422,10 +10239,72 @@ impl<'a> BindingsBuilder<'a> {
         let flow = &mut self.scopes.current_mut().flow;
         flow.facts.last_stmt_expr = start.last_stmt_expr;
         flow.release(start.mark);
+        self.pop_checked_reads()
+    }
+
+    /// Finish binding a `match` case's test, which started at `start`: its pattern, which matched
+    /// on the live flow, and its guard, if it has one, whose paths start there. As for
+    /// `pattern and guard`, the case runs on the path on which the guard is true, and control goes
+    /// on to the next case from a merge of the path on which the guard is false and the one on
+    /// which the pattern did not match, if it can fail, which starts at `start` and holds
+    /// `failed`. A pattern that does not match may have bound some of its captures, but nothing
+    /// may rely on them. Returns both paths, and the live flow is back at `start`.
+    pub(crate) fn finish_match_case_test(
+        &mut self,
+        start: TestStart,
+        failed: Option<&NarrowOps>,
+        guard: Option<(BoundTest, TextRange)>,
+        range: TextRange,
+    ) -> BoundTest {
+        let guard_false_path = guard.map(|(bound, guard_range)| {
+            let flow = &mut self.scopes.current_mut().flow;
+            let facts = flow.facts.clone();
+            let mark = flow.mark();
+            self.write_test_path(bound.false_path, NarrowUseLocation::Start(guard_range));
+            let flow = &mut self.scopes.current_mut().flow;
+            let false_path = Delta {
+                entries: flow.snapshot_since(start.mark),
+                facts: mem::replace(&mut flow.facts, facts),
+            };
+            flow.roll_back(mark);
+            flow.release(mark);
+            self.write_test_path(bound.true_path, NarrowUseLocation::Span(guard_range));
+            false_path
+        });
+        let mut true_path = self.scopes.current_mut().take_path(&start);
+        let pattern_failed_path = failed.map(|failed| {
+            self.bind_narrow_ops(failed, NarrowUseLocation::Start(range));
+            self.scopes.current_mut().take_path(&start)
+        });
+        let mut false_path = match (pattern_failed_path, guard_false_path) {
+            (Some(pattern_failed_path), Some(guard_false_path)) => {
+                self.merge_test_paths(&start, vec![pattern_failed_path, guard_false_path], range);
+                self.scopes.current_mut().take_path(&start)
+            }
+            (Some(path), None) | (None, Some(path)) => path,
+            // Python only accepts a pattern that always matches, with no guard, in the last case.
+            (None, None) => self.scopes.current_mut().take_path(&start),
+        };
+        let checked = self.finish_test(start);
+        let scope = self.scopes.current();
+        for name in &checked {
+            scope.assume_initialized_on_path(&mut true_path, name);
+            scope.assume_initialized_on_path(&mut false_path, name);
+        }
+        BoundTest {
+            true_path: TestPath(PathChange::Delta(true_path)),
+            false_path: TestPath(PathChange::Delta(false_path)),
+        }
+    }
+
+    /// Stop collecting the reads that check initialization, which a `checked_reads.push` started.
+    /// Returns the names in the current scope that they checked, and hands every read on to the
+    /// enclosing collection, if there is one.
+    pub(crate) fn pop_checked_reads(&mut self) -> Vec<Name> {
         let checked = self
             .checked_reads
             .pop()
-            .expect("a boolean operation pushes its reads when it starts");
+            .expect("checked reads are collected from a push");
         if let Some(enclosing) = self.checked_reads.last_mut() {
             enclosing.extend(checked.iter().cloned());
         }
@@ -7441,12 +10320,15 @@ impl<'a> BindingsBuilder<'a> {
     /// continued from `start`, whose mark is the innermost open mark. Afterwards the live flow is
     /// the path on which `test` is true, and `start`'s mark is the innermost open mark again.
     /// Returns what the path on which `test` is false changed since `start`, and the narrows of
-    /// `test` if it is a single test.
+    /// `test` if it is a single test. `tested` says whether the operation tests the truth of
+    /// `test`'s value, which the last operand of a boolean operation whose value is used leaves to
+    /// the code that uses it.
     fn bind_test_from(
         &mut self,
         test: &mut Expr,
         usage: &mut Usage,
         start: &TestStart,
+        tested: bool,
     ) -> (Delta, Option<NarrowOps>) {
         if !matches!(
             test,
@@ -7456,7 +10338,7 @@ impl<'a> BindingsBuilder<'a> {
                     ..
                 })
         ) {
-            return self.bind_atomic_test(test, usage, start);
+            return self.bind_atomic_test(test, usage, start, tested);
         }
         // A boolean operation or a negation merges or swaps its paths at its own start: what its
         // operands narrow is the flow there, which a merge of their paths takes as its base.
@@ -7472,7 +10354,8 @@ impl<'a> BindingsBuilder<'a> {
                 op, values, range, ..
             }) => {
                 let (op, range) = (*op, *range);
-                let (decided, excluded) = self.bind_bool_op_operands(op, values, usage, &own);
+                let (decided, excluded) =
+                    self.bind_bool_op_operands(op, values, usage, &own, tested);
                 let false_path = match op {
                     // The live flow is the path on which every operand was true.
                     BoolOp::And => {
@@ -7501,8 +10384,9 @@ impl<'a> BindingsBuilder<'a> {
                 };
                 (false_path, None)
             }
+            // A negation tests the truth of its operand.
             Expr::UnaryOp(ExprUnaryOp { operand, .. }) => {
-                let (negated, ops) = self.bind_test_from(operand, usage, &own);
+                let (negated, ops) = self.bind_test_from(operand, usage, &own, true);
                 let scope = self.scopes.current_mut();
                 let true_path = scope.take_path(&own);
                 scope.write_path(negated);
@@ -7521,15 +10405,19 @@ impl<'a> BindingsBuilder<'a> {
     }
 
     /// Bind a test that is neither a boolean operation nor a negation from the live flow, as for
-    /// `bind_test_from`: its own reads and writes, which both of its paths share, then its narrows
-    /// on each path.
+    /// `bind_test_from`: its own reads and writes, which both of its paths share, the raise point
+    /// of testing its truth if `tested`, then its narrows on each path.
     fn bind_atomic_test(
         &mut self,
         test: &mut Expr,
         usage: &mut Usage,
         start: &TestStart,
+        tested: bool,
     ) -> (Delta, Option<NarrowOps>) {
         self.ensure_expr(test, usage);
+        if tested && self.scopes.in_raise_region() && raise_flags(test).truth_test {
+            self.scopes.raise_point(Op::TruthTest);
+        }
         // A missing expression from parse-error recovery shares its empty range with others,
         // which would give their narrows the same key, and reads no names anyway.
         let ops = if matches!(test, Expr::Name(name) if Ast::is_synthesized_empty_name(name)) {
@@ -7558,12 +10446,15 @@ impl<'a> BindingsBuilder<'a> {
     /// operation, which are the false paths of an `and` and the true paths of an `or`, and,
     /// for an `and` of two `is None` tests of distinct names, the relation its false path
     /// establishes. The live flow is the path on which the last operand let evaluation continue.
+    /// The operation tests the truth of every operand but the last, and of the last if
+    /// `last_tested`.
     fn bind_bool_op_operands(
         &mut self,
         op: BoolOp,
         values: &mut [Expr],
         usage: &mut Usage,
         start: &TestStart,
+        last_tested: bool,
     ) -> (Vec<Delta>, Option<ExcludedNonePair>) {
         let short_circuit = match op {
             BoolOp::And => Some(false),
@@ -7573,11 +10464,18 @@ impl<'a> BindingsBuilder<'a> {
         // rules that path out.
         let mut decided = Vec::with_capacity(values.len());
         let mut atomic_ops = Vec::with_capacity(values.len());
-        for value in values.iter_mut() {
-            let (false_path, ops) = self.bind_test_from(value, &mut usage.as_condition(), start);
+        // Whether an earlier operand always decides the operation, so that evaluation never
+        // reaches this one.
+        let mut decided_earlier = false;
+        let last = values.len().saturating_sub(1);
+        for (i, value) in values.iter_mut().enumerate() {
+            let tested = i < last || last_tested;
+            let (false_path, ops) =
+                self.bind_test_from(value, &mut usage.as_condition(), start, tested);
             atomic_ops.push(ops);
             let static_value = self.sys_info.evaluate_bool(value);
-            let ruled_out = static_value.is_some() && static_value != short_circuit;
+            let ruled_out =
+                decided_earlier || (static_value.is_some() && static_value != short_circuit);
             match op {
                 BoolOp::And => decided.push((false_path, ruled_out)),
                 BoolOp::Or => {
@@ -7589,6 +10487,7 @@ impl<'a> BindingsBuilder<'a> {
             // An operand that always decides the operation makes the rest of it unreachable.
             if static_value == short_circuit {
                 self.scopes.set_definitely_unreachable(true);
+                decided_earlier = true;
             }
         }
         let decided = if decided.iter().all(|(_, ruled_out)| *ruled_out) {
@@ -7617,7 +10516,8 @@ impl<'a> BindingsBuilder<'a> {
         usage: &mut Usage,
     ) {
         let start = self.start_test();
-        let (mut paths, _) = self.bind_bool_op_operands(op, values, usage, &start);
+        // The code that uses the value tests the truth of the last operand, if anything does.
+        let (mut paths, _) = self.bind_bool_op_operands(op, values, usage, &start, false);
         let through_every_operand = self.scopes.current_mut().take_path(&start);
         let initialized: Vec<NameId> = through_every_operand
             .entries
@@ -7654,7 +10554,7 @@ impl<'a> BindingsBuilder<'a> {
     fn merge_test_paths(&mut self, start: &TestStart, paths: Vec<Delta>, range: TextRange) {
         let paths = paths
             .into_iter()
-            .map(|path| (path, Unwritten::AtMark))
+            .map(|path| MergePath::new(path, Unwritten::AtMark))
             .collect();
         self.merge_flow(
             start.facts.clone(),

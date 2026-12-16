@@ -5,6 +5,8 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::mem;
+
 use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_graph::index::Idx;
 use pyrefly_python::ast::Ast;
@@ -23,6 +25,7 @@ use ruff_python_ast::ExprAttribute;
 use ruff_python_ast::ExprBinOp;
 use ruff_python_ast::ExprBoolOp;
 use ruff_python_ast::ExprCall;
+use ruff_python_ast::ExprContext;
 use ruff_python_ast::ExprLambda;
 use ruff_python_ast::ExprName;
 use ruff_python_ast::ExprNoneLiteral;
@@ -59,14 +62,18 @@ use crate::binding::binding::PrivateAttributeAccessCheck;
 use crate::binding::binding::SuperStyle;
 use crate::binding::bindings::BindingsBuilder;
 use crate::binding::bindings::InitializationStatus;
-use crate::binding::bindings::LegacyTParamCollector;
-use crate::binding::bindings::LegacyTParamId;
 use crate::binding::bindings::NameLookupResult;
 use crate::binding::narrow::AtomicNarrowOp;
 use crate::binding::narrow::NarrowOps;
 use crate::binding::narrow::NarrowSource;
+use crate::binding::raises::Op;
+use crate::binding::raises::Raise;
+use crate::binding::raises::condition_raises;
+use crate::binding::raises::iteration_cannot_raise;
+use crate::binding::raises::raise_flags;
 use crate::binding::scope::FlowIdx;
 use crate::binding::scope::FlowStyle;
+use crate::binding::scope::NameReadInfo;
 use crate::binding::scope::Scope;
 use crate::binding::scope::TerminationKind;
 use crate::binding::scope::TestPath;
@@ -135,8 +142,12 @@ pub(crate) enum Usage {
     /// Like `CurrentIdx`, but for a condition, such as an `if` test, whose names are narrowed
     /// afterward and so should not pin partial types.
     Condition(Idx<Key>),
-    /// A name lookup that no binding owns, such as when a narrowing looks up the name it narrows.
+    /// A name lookup that no binding owns, such as the argument of `reveal_type`, which observes
+    /// a value without pinning its partial types.
     Inspection,
+    /// The lookup of the name that a narrow applies to. It is not a read: the test that the narrow
+    /// comes from read the name where it is evaluated, and checked its initialization there.
+    Narrow,
     /// Static type context that does not pin partial types.
     Static(StaticUsage, Evaluation),
     /// An expression that no binding type-checks, such as an invalid assignment target.
@@ -178,7 +189,7 @@ impl Usage {
     pub(crate) fn as_condition(&self) -> Self {
         match self {
             Self::CurrentIdx(idx) | Self::Condition(idx) => Self::Condition(*idx),
-            Self::Inspection | Self::Static(..) | Self::Unchecked => self.clone(),
+            Self::Inspection | Self::Narrow | Self::Static(..) | Self::Unchecked => self.clone(),
         }
     }
 
@@ -218,9 +229,11 @@ impl Usage {
     fn evaluation(&self) -> Evaluation {
         match self {
             Self::Static(_, evaluation) => *evaluation,
-            Self::CurrentIdx(_) | Self::Condition(_) | Self::Inspection | Self::Unchecked => {
-                Evaluation::Eager
-            }
+            Self::CurrentIdx(_)
+            | Self::Condition(_)
+            | Self::Inspection
+            | Self::Narrow
+            | Self::Unchecked => Evaluation::Eager,
         }
     }
 
@@ -233,7 +246,7 @@ impl Usage {
     pub(crate) fn current_idx(&self) -> Option<Idx<Key>> {
         match self {
             Usage::CurrentIdx(idx) | Usage::Condition(idx) => Some(*idx),
-            Usage::Inspection | Usage::Static(..) | Usage::Unchecked => None,
+            Usage::Inspection | Usage::Narrow | Usage::Static(..) | Usage::Unchecked => None,
         }
     }
 
@@ -248,7 +261,7 @@ impl Usage {
     }
 
     pub(crate) fn checks_initialization(&self) -> bool {
-        !self.is_static() && !matches!(self, Usage::Unchecked)
+        !self.is_static() && !matches!(self, Usage::Narrow | Usage::Unchecked)
     }
 }
 
@@ -381,54 +394,26 @@ impl TestAssertion {
     }
 }
 
+/// What an expression's operation does to the flow once it is evaluated, after its raise point.
+enum AfterOperation {
+    /// The flow continues.
+    Continue,
+    /// The flow continues with these narrows, as after a test helper such as `assertIsNotNone`.
+    Narrow(NarrowOps, TextRange),
+    /// The flow ends, as after `sys.exit()`.
+    Terminate(TerminationKind),
+}
+
 impl<'a> BindingsBuilder<'a> {
     /// Ensure the name in an `ExprName`. Note that unlike `ensure_expr`, it
     /// does not require a mutable ref.
     pub(crate) fn ensure_expr_name(&mut self, x: &ExprName, usage: &mut Usage) {
         let name = Ast::expr_name_identifier(x.clone());
-        self.ensure_name(&name, usage, None)
+        self.ensure_name(&name, usage)
     }
 
-    fn ensure_name(
-        &mut self,
-        name: &Identifier,
-        usage: &mut Usage,
-        tparams_builder: Option<&mut LegacyTParamCollector>,
-    ) {
-        self.ensure_name_in_type(name, usage, tparams_builder, false)
-    }
-
-    fn ensure_name_in_type(
-        &mut self,
-        name: &Identifier,
-        usage: &mut Usage,
-        tparams_builder: Option<&mut LegacyTParamCollector>,
-        is_runtime_evaluated_annotation: bool,
-    ) {
-        self.ensure_name_impl(
-            name,
-            usage,
-            tparams_builder
-                .map(|tparams_builder| (tparams_builder, LegacyTParamId::Name(name.clone()))),
-            is_runtime_evaluated_annotation,
-        )
-    }
-
-    fn ensure_simple_attr(
-        &mut self,
-        value: &Identifier,
-        attrs: Vec1<Identifier>,
-        usage: &mut Usage,
-        tparams_builder: Option<&mut LegacyTParamCollector>,
-    ) {
-        self.ensure_name_impl(
-            value,
-            usage,
-            tparams_builder.map(|tparams_builder| {
-                (tparams_builder, LegacyTParamId::Attr(value.clone(), attrs))
-            }),
-            false,
-        )
+    fn ensure_name(&mut self, name: &Identifier, usage: &mut Usage) {
+        self.ensure_name_impl(name, usage, false)
     }
 
     /// Given a name appearing in an expression, record a read of that name at the current
@@ -446,16 +431,10 @@ impl<'a> BindingsBuilder<'a> {
     ///   which allow uses of nonlocals, versus mutable lookups that do not
     ///   (unless the nonlocal was explicitly mutably captured by a `global`
     ///   or `nonlocal` statement).
-    /// - An optional `tparams_lookup`, which intercepts names - but only
-    ///   in static type contexts - that map to legacy type variables. It
-    ///   is a flexible callback in order to handle not only bare name type
-    ///   variables, but also `<module>.<name>` type variables, which have
-    ///   to be modeled as attribute narrows of the module at solve time.
     fn ensure_name_impl(
         &mut self,
         name: &Identifier,
         usage: &mut Usage,
-        tparams_lookup: Option<(&mut LegacyTParamCollector, LegacyTParamId)>,
         is_runtime_evaluated_annotation: bool,
     ) {
         let short_name = ShortIdentifier::new(name);
@@ -474,20 +453,13 @@ impl<'a> BindingsBuilder<'a> {
         if let Some(shape_var) = self.shape_var(&name.id) {
             return self.insert_read(short_name, Binding::Quantified(Box::new(shape_var)));
         }
-        let lookup_result = if usage.is_static()
-            && let Some((tparams_collector, tparam_id)) = tparams_lookup
-        {
-            self.intercept_lookup(tparams_collector, tparam_id, usage)
-        } else {
-            self.lookup_name(Hashed::new(&name.id), usage)
-        };
+        let lookup_result = self.lookup_name(Hashed::new(&name.id), usage);
         match lookup_result {
             NameLookupResult::Found {
                 idx: lookup_result_idx,
                 value_idx,
                 initialized: is_initialized,
                 is_module_scope,
-                is_outer_class_type_parameter,
                 class_scope_fallback,
             } => {
                 if let Some(fallback) = class_scope_fallback {
@@ -495,12 +467,6 @@ impl<'a> BindingsBuilder<'a> {
                 }
                 if self.track_classmethod_uses {
                     self.record_classmethod_use(value_idx.unwrap_or(lookup_result_idx));
-                }
-                if is_outer_class_type_parameter {
-                    return self.insert_read(
-                        short_name,
-                        Binding::OuterClassTypeParameter(lookup_result_idx, name.range),
-                    );
                 }
                 // Uninitialized local errors are only reported in usage contexts that check
                 // initialization, and never in stubs.
@@ -596,6 +562,12 @@ impl<'a> BindingsBuilder<'a> {
             // This is necessary so that, e.g. `[x for x in x]` correctly uses the outer scope for
             // the `in x` lookup.
             self.ensure_expr(&mut comp.iter, usage);
+            // Iterating may raise. A comprehension runs in place, so its raise points are those of
+            // the enclosing scope, and so does a generator expression (see
+            // `Scopes::raising_scope_index`).
+            if !iteration_cannot_raise(comp.is_async, &comp.iter) {
+                self.scopes.raise_point(Op::Fetch);
+            }
             if i == 0 {
                 self.scopes.push(Scope::comprehension(range));
             }
@@ -621,6 +593,22 @@ impl<'a> BindingsBuilder<'a> {
             for x in comp.ifs.iter_mut() {
                 let bound = self.bind_test(x, &mut usage.as_condition());
                 self.write_test_path(bound.true_path, NarrowUseLocation::Span(comp.range));
+            }
+        }
+    }
+
+    /// Record the raise points of a comprehension's later iterations once its element is evaluated:
+    /// each iteration after the first fetches the next item of a clause, stores it in the clause's
+    /// target and tests the clause's conditions in the state the one before it leaves. So a clause
+    /// records a point there if its fetch, its store or one of its conditions may raise, as a `for`
+    /// loop does on a path back to its head.
+    fn record_comprehension_retests(&mut self, comprehensions: &[Comprehension]) {
+        for comp in comprehensions {
+            if !iteration_cannot_raise(comp.is_async, &comp.iter)
+                || raise_flags(&comp.target).operation != Raise::Never
+                || comp.ifs.iter().any(|test| condition_raises(test).0)
+            {
+                self.scopes.raise_point(Op::Fetch);
             }
         }
     }
@@ -713,37 +701,34 @@ impl<'a> BindingsBuilder<'a> {
     // The logic is intentionally syntax-based as we want to avoid checking whether the base type
     // is `unittest.TestCase` on every single method invocation.
     fn as_assert_in_test(&self, func: &Expr) -> Option<TestAssertion> {
-        if let Some(class_name) = self.scopes.enclosing_class_name() {
-            let class_name_str = class_name.as_str();
-            if !(class_name_str.contains("test") || class_name_str.contains("Test")) {
-                return None;
-            }
-            match func {
-                Expr::Attribute(ExprAttribute { value, attr, .. })
-                    if let Expr::Name(base_name) = &**value
-                        && base_name.id.as_str() == "self" =>
-                {
-                    match attr.id.as_str() {
-                        "assertTrue" => Some(TestAssertion::AssertTrue),
-                        "assertFalse" => Some(TestAssertion::AssertFalse),
-                        "assertIsNone" => Some(TestAssertion::AssertIsNone),
-                        "assertIsNotNone" => Some(TestAssertion::AssertIsNotNone),
-                        "assertIsInstance" => Some(TestAssertion::AssertIsInstance),
-                        "assertNotIsInstance" => Some(TestAssertion::AssertNotIsInstance),
-                        "assertIs" => Some(TestAssertion::AssertIs),
-                        "assertIsNot" => Some(TestAssertion::AssertIsNot),
-                        "assertEqual" => Some(TestAssertion::AssertEqual),
-                        "assertNotEqual" => Some(TestAssertion::AssertNotEqual),
-                        "assertIn" => Some(TestAssertion::AssertIn),
-                        "assertNotIn" => Some(TestAssertion::AssertNotIn),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            }
-        } else {
-            None
+        // Match the call first: it is cheap, and few calls are `self.assertXXX()`, so the class
+        // name is searched only for those.
+        let Expr::Attribute(ExprAttribute { value, attr, .. }) = func else {
+            return None;
+        };
+        let Expr::Name(base_name) = &**value else {
+            return None;
+        };
+        if base_name.id.as_str() != "self" {
+            return None;
         }
+        let assertion = match attr.id.as_str() {
+            "assertTrue" => TestAssertion::AssertTrue,
+            "assertFalse" => TestAssertion::AssertFalse,
+            "assertIsNone" => TestAssertion::AssertIsNone,
+            "assertIsNotNone" => TestAssertion::AssertIsNotNone,
+            "assertIsInstance" => TestAssertion::AssertIsInstance,
+            "assertNotIsInstance" => TestAssertion::AssertNotIsInstance,
+            "assertIs" => TestAssertion::AssertIs,
+            "assertIsNot" => TestAssertion::AssertIsNot,
+            "assertEqual" => TestAssertion::AssertEqual,
+            "assertNotEqual" => TestAssertion::AssertNotEqual,
+            "assertIn" => TestAssertion::AssertIn,
+            "assertNotIn" => TestAssertion::AssertNotIn,
+            _ => return None,
+        };
+        let class_name = self.scopes.enclosing_class_name()?.as_str();
+        (class_name.contains("test") || class_name.contains("Test")).then_some(assertion)
     }
 
     /// Synthesize a NamedTuple class from a functional call like `NamedTuple("X", ...)`
@@ -842,7 +827,36 @@ impl<'a> BindingsBuilder<'a> {
     }
 
     /// Execute through the expr, ensuring every name has a binding.
+    /// Bind the expression `x`, and record the raise point of its own operation (see
+    /// `operation_raise`). An annotation whose evaluation is postponed raises nothing here.
     pub(crate) fn ensure_expr(&mut self, x: &mut Expr, usage: &mut Usage) {
+        let raise = if usage.is_postponed() {
+            Raise::Never
+        } else {
+            self.operation_raise(x)
+        };
+        // A name's read raises in the state where the name is unset, before its lookup marks it
+        // set. Every other operation raises once its operands are evaluated.
+        let is_name = matches!(x, Expr::Name(_));
+        if is_name {
+            self.scopes.raise_point(Op::Expression(raise));
+        }
+        let after = self.ensure_expr_and_operands(x, usage);
+        if !is_name {
+            self.scopes.raise_point(Op::Expression(raise));
+        }
+        match after {
+            AfterOperation::Continue => {}
+            AfterOperation::Narrow(ops, range) => {
+                self.bind_narrow_ops(&ops, NarrowUseLocation::Span(range))
+            }
+            AfterOperation::Terminate(kind) => self.scopes.mark_flow_termination(kind),
+        }
+    }
+
+    /// Bind the expression `x` and the expressions in it, returning what its operation does to
+    /// the flow once it is evaluated.
+    fn ensure_expr_and_operands(&mut self, x: &mut Expr, usage: &mut Usage) -> AfterOperation {
         match x {
             Expr::Attribute(attr) => {
                 self.ensure_expr(&mut attr.value, usage);
@@ -872,12 +886,7 @@ impl<'a> BindingsBuilder<'a> {
 
                 if self.is_map_int_tuples_with_provenance(value, special_export) {
                     self.ensure_expr(&mut *value, usage);
-                    self.bind_map_int_tuples_arguments(
-                        &mut *slice,
-                        None,
-                        false,
-                        &mut usage.as_type(),
-                    );
+                    self.bind_map_int_tuples_arguments(&mut *slice, false, &mut usage.as_type());
                 } else if let Some(special_export) = special_export
                     && special_export.is_static_type_subscript()
                 {
@@ -890,16 +899,10 @@ impl<'a> BindingsBuilder<'a> {
                         && !tup.is_empty()
                     {
                         // Only the first argument to Annotated[...] is a type; the rest are metadata.
-                        self.ensure_type_impl(
-                            &mut tup.elts[0],
-                            None,
-                            false,
-                            &mut type_usage,
-                            false,
-                        );
+                        self.ensure_type_impl(&mut tup.elts[0], false, &mut type_usage, false);
                         self.bind_annotated_metadata(&mut tup.elts[1..], &type_usage);
                     } else {
-                        self.ensure_type_impl(&mut *slice, None, false, &mut type_usage, false);
+                        self.ensure_type_impl(&mut *slice, false, &mut type_usage, false);
                     }
                 } else if matches!(self.annotation_evaluation(), Evaluation::Postponed)
                     && let Expr::Name(name) = &**value
@@ -914,7 +917,7 @@ impl<'a> BindingsBuilder<'a> {
                     )
                 {
                     self.ensure_expr(&mut *value, usage);
-                    self.ensure_type_impl(&mut *slice, None, false, &mut usage.as_type(), false);
+                    self.ensure_type_impl(&mut *slice, false, &mut usage.as_type(), false);
                 } else {
                     self.ensure_expr(&mut *value, usage);
                     self.ensure_expr(&mut *slice, usage);
@@ -995,14 +998,14 @@ impl<'a> BindingsBuilder<'a> {
                     ) if matches!(call.arguments.args.first(), Some(Expr::StringLiteral(_))) => {
                         let kind = special.expect("guard already matched");
                         self.bind_inline_functional_named_tuple(call, kind);
-                        return;
+                        return AfterOperation::Continue;
                     }
                     Some(SpecialExport::AssertType) if call.arguments.args.len() > 1 => {
                         // Forward-reference support in the second argument to an `assert_type` call.
                         self.ensure_expr(&mut call.func, usage);
                         for (i, arg) in call.arguments.args.iter_mut().enumerate() {
                             if i == 1 {
-                                self.ensure_type(arg, None, Evaluation::Eager);
+                                self.ensure_type(arg, Evaluation::Eager);
                             } else {
                                 self.ensure_expr(arg, usage);
                             }
@@ -1010,13 +1013,13 @@ impl<'a> BindingsBuilder<'a> {
                         for kw in call.arguments.keywords.iter_mut() {
                             self.ensure_expr(&mut kw.value, usage);
                         }
-                        return;
+                        return AfterOperation::Continue;
                     }
                     Some(SpecialExport::Cast) if !call.arguments.is_empty() => {
                         // Forward-reference support in the first argument to a `cast` call.
                         self.ensure_expr(&mut call.func, usage);
                         if let Some(arg) = call.arguments.args.first_mut() {
-                            self.ensure_type(arg, None, Evaluation::Eager)
+                            self.ensure_type(arg, Evaluation::Eager)
                         }
                         for arg in call.arguments.args.iter_mut().skip(1) {
                             self.ensure_expr(arg, usage);
@@ -1025,18 +1028,18 @@ impl<'a> BindingsBuilder<'a> {
                             if let Some(id) = &kw.arg
                                 && id.as_str() == "typ"
                             {
-                                self.ensure_type(&mut kw.value, None, Evaluation::Eager);
+                                self.ensure_type(&mut kw.value, Evaluation::Eager);
                             } else {
                                 self.ensure_expr(&mut kw.value, usage);
                             }
                         }
-                        return;
+                        return AfterOperation::Continue;
                     }
                     Some(SpecialExport::TypeForm) if !call.arguments.is_empty() => {
                         // `TypeForm(expr)` — treat the argument as a type expression.
                         self.ensure_expr(&mut call.func, usage);
                         if let Some(arg) = call.arguments.args.first_mut() {
-                            self.ensure_type(arg, None, Evaluation::Eager)
+                            self.ensure_type(arg, Evaluation::Eager)
                         }
                         for arg in call.arguments.args.iter_mut().skip(1) {
                             self.ensure_expr(arg, usage);
@@ -1044,7 +1047,7 @@ impl<'a> BindingsBuilder<'a> {
                         for kw in call.arguments.keywords.iter_mut() {
                             self.ensure_expr(&mut kw.value, usage);
                         }
-                        return;
+                        return AfterOperation::Continue;
                     }
                     Some(SpecialExport::Super) => {
                         self.ensure_expr(&mut call.func, usage);
@@ -1103,7 +1106,7 @@ impl<'a> BindingsBuilder<'a> {
                             Key::SuperInstance(call_range),
                             Binding::SuperInstance(Box::new((style, call_range))),
                         );
-                        return;
+                        return AfterOperation::Continue;
                     }
                     _ => {}
                 }
@@ -1135,7 +1138,7 @@ impl<'a> BindingsBuilder<'a> {
                     for kw in call.arguments.keywords.iter_mut() {
                         self.ensure_expr(&mut kw.value, usage);
                     }
-                    return;
+                    return AfterOperation::Continue;
                 }
                 // `as_assert_in_test` is *not* a SpecialExport — it is a
                 // different classification of the callee. Its relative
@@ -1151,8 +1154,7 @@ impl<'a> BindingsBuilder<'a> {
                     for kw in call.arguments.keywords.iter_mut() {
                         self.ensure_expr(&mut kw.value, usage);
                     }
-                    self.bind_narrow_ops(&narrow_op, NarrowUseLocation::Span(call_range));
-                    return;
+                    return AfterOperation::Narrow(narrow_op, call_range);
                 }
                 if matches!(
                     special,
@@ -1162,13 +1164,11 @@ impl<'a> BindingsBuilder<'a> {
                     // Control flow doesn't proceed after sys.exit(),
                     // exit(), quit(), or os._exit(). The first three raise `SystemExit`,
                     // which an enclosing `with` can swallow; `os._exit()` does not.
-                    let kind = if special == Some(SpecialExport::OsExit) {
+                    return AfterOperation::Terminate(if special == Some(SpecialExport::OsExit) {
                         TerminationKind::Jump
                     } else {
                         TerminationKind::Raise
-                    };
-                    self.scopes.mark_flow_termination(kind);
-                    return;
+                    });
                 }
                 // Default: recurse into children as for any other expr.
                 x.recurse_mut(&mut |x| self.ensure_expr(x, usage));
@@ -1180,6 +1180,9 @@ impl<'a> BindingsBuilder<'a> {
                 self.bind_target_with_expr(&mut x.target, &mut x.value, &|expr, ann| {
                     Binding::Expr(ann, Box::new(expr.clone()))
                 });
+                if let Expr::Name(name) = &*x.target {
+                    self.walrus_targets.push(name.id.clone());
+                }
                 // PEP 572: walrus operators inside comprehensions bind to
                 // the enclosing (non-comprehension) scope.
                 if self.scopes.in_comprehension()
@@ -1196,11 +1199,13 @@ impl<'a> BindingsBuilder<'a> {
             Expr::ListComp(x) => {
                 self.bind_comprehensions(x.range, &mut x.generators, usage);
                 self.ensure_expr(&mut x.elt, usage);
+                self.record_comprehension_retests(&x.generators);
                 self.scopes.pop();
             }
             Expr::SetComp(x) => {
                 self.bind_comprehensions(x.range, &mut x.generators, usage);
                 self.ensure_expr(&mut x.elt, usage);
+                self.record_comprehension_retests(&x.generators);
                 self.scopes.pop();
             }
             Expr::DictComp(x) => {
@@ -1209,16 +1214,18 @@ impl<'a> BindingsBuilder<'a> {
                     self.ensure_expr(key, usage);
                 }
                 self.ensure_expr(&mut x.value, usage);
+                self.record_comprehension_retests(&x.generators);
                 self.scopes.pop();
             }
             Expr::Generator(x) => {
                 self.bind_comprehensions(x.range, &mut x.generators, usage);
                 self.ensure_expr(&mut x.elt, usage);
+                self.record_comprehension_retests(&x.generators);
                 self.scopes.pop();
             }
             Expr::Name(x) => {
                 let name = Ast::expr_name_identifier(x.clone());
-                self.ensure_name(&name, usage, None);
+                self.ensure_name(&name, usage);
             }
             Expr::Yield(x) => {
                 self.record_yield(x.clone());
@@ -1229,6 +1236,44 @@ impl<'a> BindingsBuilder<'a> {
             _ => {
                 x.recurse_mut(&mut |x| self.ensure_expr(x, usage));
             }
+        }
+        AfterOperation::Continue
+    }
+
+    /// How the operation `x` performs once its operands are evaluated may raise here, with a
+    /// read or deletion of a name resolved by whether the name may be unset (see
+    /// `Scopes::unset_name_raise`), which must be decided before the name's lookup marks it set.
+    /// `Raise::Never` outside a `try` statement whose blocks see the states where it may raise.
+    #[inline]
+    pub(crate) fn operation_raise(&self, x: &Expr) -> Raise {
+        if !self.scopes.in_raise_region() {
+            return Raise::Never;
+        }
+        match raise_flags(x).operation {
+            Raise::IfUnset => match x {
+                Expr::Name(x) => match self.scopes.unset_name_raise(&x.id, x.ctx) {
+                    // A read that finds a builtin raises only where something deleted the name
+                    // from `builtins`, so it raises no more than a read of a bound global does. An
+                    // earlier read of the builtin adds it to the module's names, where later reads
+                    // find it.
+                    Raise::Assumed
+                        if x.ctx == ExprContext::Load
+                            && matches!(
+                                self.look_up_name_for_read(Hashed::new(&x.id), &Usage::Inspection),
+                                NameReadInfo::ImplicitImport { .. }
+                                    | NameReadInfo::Anywhere {
+                                        implicit_import_module: Some(_),
+                                        ..
+                                    }
+                            ) =>
+                    {
+                        Raise::Never
+                    }
+                    raise => raise,
+                },
+                _ => unreachable!("only reading or deleting a name raises if the name is unset"),
+            },
+            raise => raise,
         }
     }
 
@@ -1255,15 +1300,9 @@ impl<'a> BindingsBuilder<'a> {
     }
 
     /// Execute through the expr, ensuring every name has a binding.
-    pub(crate) fn ensure_type(
-        &mut self,
-        x: &mut Expr,
-        tparams_builder: Option<&mut LegacyTParamCollector>,
-        evaluation: Evaluation,
-    ) {
+    pub(crate) fn ensure_type(&mut self, x: &mut Expr, evaluation: Evaluation) {
         self.ensure_type_with_usage(
             x,
-            tparams_builder,
             &mut Usage::Static(
                 StaticUsage::TypeExpression(TypeExpressionContext::Other),
                 evaluation,
@@ -1273,21 +1312,25 @@ impl<'a> BindingsBuilder<'a> {
 
     /// Like `ensure_type`, but with a specific usage context. Used by type alias
     /// construction sites to pass `TypeExpressionContext::TypeAliasValue`.
-    pub(crate) fn ensure_type_with_usage(
-        &mut self,
-        x: &mut Expr,
-        mut tparams_builder: Option<&mut LegacyTParamCollector>,
-        usage: &mut Usage,
-    ) {
+    pub(crate) fn ensure_type_with_usage(&mut self, x: &mut Expr, usage: &mut Usage) {
         let written_range = x.range();
-        self.ensure_type_impl(x, tparams_builder.as_deref_mut(), false, usage, false);
-        self.bind_shape_comment(x, written_range, tparams_builder, usage);
+        self.ensure_type_impl(x, false, usage, false);
+        self.bind_shape_comment(x, written_range, usage);
+    }
+
+    /// Run `bind` on type expressions that Python evaluates where they appear, as it does a
+    /// class's bases and a function's annotations, so that their operations record where they
+    /// may raise unless they are postponed (see `ensure_type_impl`).
+    pub(crate) fn with_evaluated_types<R>(&mut self, bind: impl FnOnce(&mut Self) -> R) -> R {
+        let evaluated = mem::replace(&mut self.evaluated_types, true);
+        let result = bind(self);
+        self.evaluated_types = evaluated;
+        result
     }
 
     pub(crate) fn ensure_type_impl(
         &mut self,
         x: &mut Expr,
-        mut tparams_builder: Option<&mut LegacyTParamCollector>,
         in_shape_string: bool,
         usage: &mut Usage,
         allow_proxy_method: bool,
@@ -1323,10 +1366,29 @@ impl<'a> BindingsBuilder<'a> {
                 "`ProxyMethod` is only valid as a direct class member annotation".to_owned(),
             );
         }
+        // An evaluated type expression raises where a value would (see `ensure_expr`): a name's
+        // read before its lookup marks the name set, and any other operation once its operands
+        // are evaluated. Reading an attribute, subscripting a type or joining two types raises
+        // only for a broken type, so it is assumed not to.
+        let evaluated = self.evaluated_types && !usage.is_postponed();
+        let raise = match x {
+            _ if !evaluated => Raise::Never,
+            Expr::Name(_) => self.operation_raise(x),
+            Expr::Attribute(_) | Expr::Subscript(_) | Expr::BinOp(_)
+                if self.scopes.in_raise_region() =>
+            {
+                Raise::Assumed
+            }
+            _ => Raise::Never,
+        };
+        let is_name = matches!(x, Expr::Name(_));
+        if is_name {
+            self.scopes.raise_point(Op::Expression(raise));
+        }
         match x {
             Expr::Name(x) => {
                 let name = Ast::expr_name_identifier(x.clone());
-                self.ensure_name_in_type(&name, usage, tparams_builder, true);
+                self.ensure_name_impl(&name, usage, true);
             }
             Expr::Subscript(ExprSubscript { value, .. })
                 if self.as_special_export(value) == Some(SpecialExport::Literal) =>
@@ -1337,7 +1399,7 @@ impl<'a> BindingsBuilder<'a> {
             Expr::Subscript(ExprSubscript { value, slice, .. })
                 if self.as_special_export(value) == Some(SpecialExport::ProxyMethod) =>
             {
-                self.ensure_type_impl(&mut *value, tparams_builder, in_shape_string, usage, true);
+                self.ensure_type_impl(&mut *value, in_shape_string, usage, true);
                 self.ensure_expr(&mut *slice, &mut usage.as_static_value());
             }
             Expr::Subscript(ExprSubscript {
@@ -1352,24 +1414,17 @@ impl<'a> BindingsBuilder<'a> {
                 // Only go inside the first argument to `Annotated`. The rest are
                 // non-type metadata, except the string of a `Shaped`, which Pyrefly
                 // reads as a shape.
-                self.ensure_type_impl(
-                    &mut *value,
-                    tparams_builder.as_deref_mut(),
-                    in_shape_string,
-                    usage,
-                    allow_proxy_method,
-                );
+                self.ensure_type_impl(&mut *value, in_shape_string, usage, allow_proxy_method);
                 // We can't destructure a mutable Box in the guard, so force unwrapping it here
                 let tup = slice.as_tuple_expr_mut().unwrap();
                 self.ensure_type_impl(
                     &mut tup.elts[0],
-                    tparams_builder.as_deref_mut(),
                     in_shape_string,
                     &mut type_usage,
                     allow_proxy_method,
                 );
                 let bound_as_shape = special == SpecialExport::Shaped
-                    && self.bind_shape_string(*range, tup, tparams_builder, &mut type_usage);
+                    && self.bind_shape_string(*range, tup, &mut type_usage);
                 if !bound_as_shape {
                     self.bind_annotated_metadata(&mut tup.elts[1..], usage);
                 }
@@ -1377,31 +1432,13 @@ impl<'a> BindingsBuilder<'a> {
             Expr::Subscript(ExprSubscript { value, slice, .. })
                 if self.is_map_int_tuples(value) =>
             {
-                self.ensure_type_impl(
-                    &mut *value,
-                    tparams_builder.as_deref_mut(),
-                    in_shape_string,
-                    usage,
-                    allow_proxy_method,
-                );
-                self.bind_map_int_tuples_arguments(
-                    &mut *slice,
-                    tparams_builder,
-                    in_shape_string,
-                    &mut type_usage,
-                );
+                self.ensure_type_impl(&mut *value, in_shape_string, usage, allow_proxy_method);
+                self.bind_map_int_tuples_arguments(&mut *slice, in_shape_string, &mut type_usage);
             }
             Expr::Subscript(ExprSubscript { value, slice, .. }) => {
-                self.ensure_type_impl(
-                    &mut *value,
-                    tparams_builder.as_deref_mut(),
-                    in_shape_string,
-                    usage,
-                    allow_proxy_method,
-                );
+                self.ensure_type_impl(&mut *value, in_shape_string, usage, allow_proxy_method);
                 self.ensure_type_impl(
                     &mut *slice,
-                    tparams_builder,
                     in_shape_string,
                     &mut type_usage,
                     allow_proxy_method,
@@ -1424,7 +1461,6 @@ impl<'a> BindingsBuilder<'a> {
                         *x = expr;
                         self.ensure_type_impl(
                             x,
-                            tparams_builder,
                             in_shape_string,
                             &mut usage.as_postponed(),
                             allow_proxy_method,
@@ -1448,6 +1484,9 @@ impl<'a> BindingsBuilder<'a> {
             Expr::Call(_) => self.ensure_expr(x, &mut usage.as_static_value()),
             // Bind walrus so we don't crash when looking up the assigned name later.
             Expr::Named(_) => self.ensure_expr(x, &mut usage.as_static_value()),
+            // Bind a boolean operation and a conditional expression, neither a valid type, as
+            // expressions, so that a walrus in one of their branches assigns only on its paths.
+            Expr::BoolOp(_) | Expr::If(_) => self.ensure_expr(x, &mut usage.as_static_value()),
             // Bind yield and yield from so we don't crash when checking return type later.
             Expr::Yield(_) => {
                 self.ensure_expr(x, &mut usage.as_static_value());
@@ -1455,15 +1494,7 @@ impl<'a> BindingsBuilder<'a> {
             Expr::YieldFrom(_) => {
                 self.ensure_expr(x, &mut usage.as_static_value());
             }
-            Expr::Attribute(..)
-                if let Some((base, attrs)) = chase_static_attr_chain(x)
-                // We assume "args" and "kwargs" are ParamSpec attributes rather than imported TypeVars.
-                    && attrs.last().id != "args"
-                    && attrs.last().id != "kwargs" =>
-            {
-                // We intercept dotted names (e.g. `mod.T` or `pkg.mod.T`) to check if the
-                // final attribute is an imported legacy type parameter.
-                //
+            Expr::Attribute(..) if let Some((base, _)) = chase_static_attr_chain(x) => {
                 // The value part of an attribute access is a module/object reference,
                 // not a type annotation. For example, in `x: pd.DataFrame`, `pd` is a
                 // module access — not a type reference — so it should not trigger
@@ -1473,33 +1504,11 @@ impl<'a> BindingsBuilder<'a> {
                     Usage::Static(..) => usage.as_static_value(),
                     ref u => u.clone(),
                 };
-                self.ensure_simple_attr(
-                    &Ast::expr_name_identifier(base),
-                    attrs,
-                    &mut attr_value_usage,
-                    tparams_builder,
-                );
-            }
-            Expr::Attribute(ExprAttribute { value, attr, .. })
-                if let Expr::Name(name_expr) = &**value
-                    && (attr.id == "args" || attr.id == "kwargs") =>
-            {
-                // P.args / P.kwargs: resolve P through the legacy tparam collector if P
-                // is already there (e.g. from `Callable[P, ...]`), but do NOT add P as
-                // a new legacy type parameter. This prevents P from being incorrectly
-                // introduced as a tparam when it is only referenced via P.args/P.kwargs
-                // without being bound by a Callable parameter.
-                let name = Ast::expr_name_identifier(name_expr.clone());
-                let id = LegacyTParamId::Name(name.clone());
-                let resolved = tparams_builder
-                    .as_deref_mut()
-                    .and_then(|tb| self.try_intercept_lookup(tb, &id));
-                // Same as above: args/kwargs attribute values are not type references.
-                let mut attr_value_usage = match *usage {
-                    Usage::Static(..) => usage.as_static_value(),
-                    ref u => u.clone(),
-                };
-                self.ensure_name(&name, &mut attr_value_usage, resolved.and(tparams_builder));
+                if evaluated {
+                    let read = self.operation_raise(&Expr::Name(base.clone()));
+                    self.scopes.raise_point(Op::Expression(read));
+                }
+                self.ensure_name(&Ast::expr_name_identifier(base), &mut attr_value_usage);
             }
             Expr::BinOp(ExprBinOp {
                 left,
@@ -1514,20 +1523,8 @@ impl<'a> BindingsBuilder<'a> {
                 let right_is_forward_ref = matches!(&**right, Expr::StringLiteral(s) if as_forward_ref(s, in_shape_string).is_some());
 
                 // Recurse into children to handle string literal parsing
-                self.ensure_type_impl(
-                    left,
-                    tparams_builder.as_deref_mut(),
-                    in_shape_string,
-                    usage,
-                    allow_proxy_method,
-                );
-                self.ensure_type_impl(
-                    right,
-                    tparams_builder,
-                    in_shape_string,
-                    usage,
-                    allow_proxy_method,
-                );
+                self.ensure_type_impl(left, in_shape_string, usage, allow_proxy_method);
+                self.ensure_type_impl(right, in_shape_string, usage, allow_proxy_method);
 
                 // Only create the check if we're in an executable file, at least one side
                 // is a forward ref, and the union is evaluated where it appears (a postponed
@@ -1557,7 +1554,6 @@ impl<'a> BindingsBuilder<'a> {
                     }
                     self.ensure_type_impl(
                         &mut item.value,
-                        tparams_builder.as_deref_mut(),
                         in_shape_string,
                         usage,
                         allow_proxy_method,
@@ -1565,14 +1561,11 @@ impl<'a> BindingsBuilder<'a> {
                 }
             }
             _ => x.recurse_mut(&mut |x| {
-                self.ensure_type_impl(
-                    x,
-                    tparams_builder.as_deref_mut(),
-                    in_shape_string,
-                    usage,
-                    allow_proxy_method,
-                )
+                self.ensure_type_impl(x, in_shape_string, usage, allow_proxy_method)
             }),
+        }
+        if !is_name {
+            self.scopes.raise_point(Op::Expression(raise));
         }
     }
 

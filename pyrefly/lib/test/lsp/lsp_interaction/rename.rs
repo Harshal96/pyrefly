@@ -178,6 +178,106 @@ fn test_rename_third_party_symbols_in_venv_is_not_allowed() {
     interaction.shutdown().unwrap();
 }
 
+/// Rename cannot edit the bundled stub of `dict`, so it refuses to rename `B.keys`, which overrides
+/// `dict.keys`. The refusal tells the user which member blocks the rename.
+#[test]
+fn test_rename_override_of_bundled_member_is_refused() {
+    let root = TempDir::new().unwrap();
+    let path = root.path().join("main.py");
+    std::fs::write(
+        &path,
+        "class B(dict):\n    def keys(self): return super().keys()\n",
+    )
+    .unwrap();
+
+    let mut interaction = LspInteraction::new();
+    interaction.set_root(root.path().to_path_buf());
+    interaction
+        .initialize(InitializeSettings {
+            workspace_folders: Some(vec![(
+                "test".to_owned(),
+                Uri::from_file_path(root.path()).unwrap(),
+            )]),
+            configuration: Some(Some(json!([{ "indexing_mode": "lazy_blocking" }]))),
+            ..Default::default()
+        })
+        .unwrap();
+    interaction.client.did_open("main.py");
+
+    let text_document = json!({"uri": Uri::from_file_path(&path).unwrap().to_string()});
+    let position = json!({"line": 1, "character": 8});
+    interaction
+        .client
+        .send_request::<PrepareRenameRequest>(json!({
+            "textDocument": text_document,
+            "position": position,
+        }))
+        .expect_response_error(json!({
+            "code": -32600,
+            "message": "Cannot rename `keys`: it overrides `dict.keys`, which is outside the project",
+            "data": null,
+        }))
+        .unwrap();
+    interaction
+        .client
+        .send_request::<RenameRequest>(json!({
+            "textDocument": text_document,
+            "position": position,
+            "newName": "renamed",
+        }))
+        .expect_response_error(json!({
+            "code": -32600,
+            "message": "Cannot rename `keys`: it overrides `dict.keys`, which is outside the project",
+            "data": null,
+        }))
+        .unwrap();
+
+    interaction.shutdown().unwrap();
+}
+
+/// Rename refuses an override of `dict.keys` in `lib.py`, which the editor has not opened, from a
+/// use of it in `main.py`.
+#[test]
+fn test_rename_override_of_bundled_member_in_unopened_file() {
+    let root = TempDir::new().unwrap();
+    std::fs::write(
+        root.path().join("lib.py"),
+        "class B(dict):\n    def keys(self): return super().keys()\n",
+    )
+    .unwrap();
+    let main = root.path().join("main.py");
+    std::fs::write(&main, "from lib import B\nB().keys()\n").unwrap();
+
+    let mut interaction = LspInteraction::new();
+    interaction.set_root(root.path().to_path_buf());
+    interaction
+        .initialize(InitializeSettings {
+            workspace_folders: Some(vec![(
+                "test".to_owned(),
+                Uri::from_file_path(root.path()).unwrap(),
+            )]),
+            configuration: Some(Some(json!([{ "indexing_mode": "lazy_blocking" }]))),
+            ..Default::default()
+        })
+        .unwrap();
+    interaction.client.did_open("main.py");
+
+    interaction
+        .client
+        .send_request::<PrepareRenameRequest>(json!({
+            "textDocument": {"uri": Uri::from_file_path(&main).unwrap().to_string()},
+            "position": {"line": 1, "character": 5},
+        }))
+        .expect_response_error(json!({
+            "code": -32600,
+            "message": "Cannot rename `keys`: it overrides `dict.keys`, which is outside the project",
+            "data": null,
+        }))
+        .unwrap();
+
+    interaction.shutdown().unwrap();
+}
+
 #[test]
 fn test_rename_editable_package_symbols_is_allowed() {
     // This test verifies that symbols from editable packages CAN be renamed.
@@ -470,10 +570,10 @@ fn test_rename_kwarg_in_unopened_file() {
     interaction.shutdown().unwrap();
 }
 
-/// Find-references reports `Person(...)` in usage.py as a reference to `Person.__init__`, but
-/// that range spells the class name. RenameRequest must not rewrite it into the new method name.
+/// Python looks up `__init__` by name, so rename refuses it. It does not rewrite `Person(...)` in
+/// usage.py either.
 #[test]
-fn test_rename_dunder_init_skips_constructor_call_sites_across_files() {
+fn test_rename_dunder_init_is_refused() {
     let root = get_test_files_root();
     let root_path = root.path().join("constructor_references");
     let scope_uri = Uri::from_file_path(root_path.clone()).unwrap();
@@ -505,15 +605,10 @@ fn test_rename_dunder_init_skips_constructor_call_sites_across_files() {
             },
             "newName": "__init2__"
         }))
-        .expect_response(json!({
-            "changes": {
-                Uri::from_file_path(&person).unwrap().to_string(): [
-                    {
-                        "newText":"__init2__",
-                        "range":{"start":{"line":7,"character":8},"end":{"line":7,"character":16}}
-                    },
-                ]
-            }
+        .expect_response_error(json!({
+            "code": -32600,
+            "message": "Cannot rename `__init__`: Python looks up dunder names by name",
+            "data": null,
         }))
         .unwrap();
 
@@ -702,6 +797,61 @@ def f(r: R, h: list[int]):
                             "end": {"line": 5, "character": 19}
                         }
                     }
+                ]
+            }
+        }))
+        .unwrap();
+
+    interaction.shutdown().unwrap();
+}
+
+/// Rename from the implementation of an overloaded function also renames each `@overload`.
+#[test]
+fn test_rename_overloaded_function_from_implementation() {
+    let root = TempDir::new().unwrap();
+    let path = root.path().join("c.py");
+    std::fs::write(
+        &path,
+        r#"from typing import overload
+@overload
+def g(x: int) -> int: ...
+@overload
+def g(x: str) -> str: ...
+def g(x):
+    return x
+g(1)
+"#,
+    )
+    .unwrap();
+
+    let mut interaction = LspInteraction::new();
+    interaction.set_root(root.path().to_path_buf());
+    interaction
+        .initialize(InitializeSettings {
+            workspace_folders: Some(vec![(
+                "test".to_owned(),
+                Uri::from_file_path(root.path()).unwrap(),
+            )]),
+            configuration: Some(Some(json!([{ "indexing_mode": "lazy_blocking" }]))),
+            ..Default::default()
+        })
+        .unwrap();
+    interaction.client.did_open("c.py");
+
+    interaction
+        .client
+        .send_request::<RenameRequest>(json!({
+            "textDocument": {"uri": Uri::from_file_path(&path).unwrap().to_string()},
+            "position": {"line": 5, "character": 4},
+            "newName": "zz"
+        }))
+        .expect_response(json!({
+            "changes": {
+                Uri::from_file_path(&path).unwrap().to_string(): [
+                    {"newText": "zz", "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 5}}},
+                    {"newText": "zz", "range": {"start": {"line": 4, "character": 4}, "end": {"line": 4, "character": 5}}},
+                    {"newText": "zz", "range": {"start": {"line": 5, "character": 4}, "end": {"line": 5, "character": 5}}},
+                    {"newText": "zz", "range": {"start": {"line": 7, "character": 0}, "end": {"line": 7, "character": 1}}}
                 ]
             }
         }))

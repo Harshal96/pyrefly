@@ -340,11 +340,10 @@ class D(C[A]):
 );
 
 testcase!(
-    bug = "We model tparam intercepts in static scope, which shadows parents and can lead to edge case bugs involving mutable captures",
     test_shadowing_interaction_with_mutable_capture,
     r#"
 def f(x: A):  # E: `A` is uninitialized
-    nonlocal A  # Should error, but it finds the annotation scope with a fake entry for `A` as a potential tparam.
+    nonlocal A  # E: Found `A`, but it is coming from the global scope
 
 class A:
     pass
@@ -392,6 +391,96 @@ def f[X](
     b: foo.T,  # E: Type parameter `T` is not included in the type parameter list
     c: foo.S,  # E: Type parameter `S` is not included in the type parameter list
 ) -> None: ...
+    "#,
+);
+
+testcase!(
+    test_legacy_tparam_spelled_two_ways,
+    TestEnv::one("foo", "from typing import TypeVar\nT = TypeVar('T')"),
+    r#"
+from typing import Generic, assert_type
+import foo
+from foo import T
+
+class C(Generic[foo.T]):
+    x: T
+    def get(self) -> T: ...
+
+def f(c: C[int]):
+    assert_type(c.x, int)
+    assert_type(c.get(), int)
+    "#,
+);
+
+// A type variable read by a name after an attribute binds the name, so a PEP 695 type parameter of
+// that name shadows it.
+testcase!(
+    test_pep695_shadows_legacy_tparam_read_by_name_after_attribute,
+    TestEnv::one("foo", "from typing import TypeVar\nT = TypeVar('T')"),
+    r#"
+import foo
+from foo import T
+
+def f(x: foo.T, y: T) -> None:
+    def g[T](z: T) -> T:  # E: Type parameter `T` shadows a type parameter of the same name from an enclosing scope
+        return z
+    "#,
+);
+
+testcase!(
+    test_nested_class_reuses_legacy_tparam_spelled_differently,
+    TestEnv::one("foo", "from typing import TypeVar\nT = TypeVar('T')"),
+    r#"
+from typing import Generic
+import foo
+from foo import T
+
+class Outer(Generic[T]):
+    class Inner(Generic[foo.T]): ...  # E: shadows
+    "#,
+);
+
+// A nested function reads a module-level variable as the join of every assignment to it.
+testcase!(
+    test_legacy_tparam_declared_twice,
+    r#"
+from typing import Callable, TypeVar, assert_type
+
+T = TypeVar("T")
+
+def f(x: T) -> T: ...
+
+T = TypeVar("T")
+
+def g(x: T) -> list[T]:
+    y: T = x
+    def inner() -> T:
+        return y
+    assert_type(inner, Callable[[], T])
+    return [y]
+
+assert_type(g(1), list[int])
+    "#,
+);
+
+testcase!(
+    test_legacy_paramspec_declared_twice,
+    r#"
+from typing import Callable, ParamSpec, TypeVar, assert_type
+
+P = ParamSpec("P")
+P = ParamSpec("P")
+R = TypeVar("R")
+
+def decorate(f: Callable[P, R]) -> Callable[P, R]:
+    def inner(*args: P.args, **kwargs: P.kwargs) -> R:
+        return f(*args, **kwargs)
+    return inner
+
+@decorate
+def g(x: int) -> str: ...
+
+assert_type(g(1), str)
     "#,
 );
 
@@ -457,11 +546,11 @@ class CustomCoercer(Generic[_Deserialized, _Serialized]):
             Type["CustomCoercer[_Deserialized, _Serialized]"],  # E: shadows
         ]
     ):
-        # The method binds new type parameters, but may not reuse the enclosing names.
+        # The method uses the type parameters of `CoercerMapping`.
         def __getitem__(
             self,
-            key: type[_Deserialized],  # E: shadows
-        ) -> type["CustomCoercer[_Deserialized, _Serialized]"]: ...  # E: shadows
+            key: type[_Deserialized],
+        ) -> type["CustomCoercer[_Deserialized, _Serialized]"]: ...
 "#,
 );
 
@@ -634,6 +723,42 @@ class C[T]:
 );
 
 testcase!(
+    test_outer_class_typevar_scope_boundaries,
+    r#"
+class A[T]:
+    def method(self, x: T) -> T:
+        def inner(y: T) -> T:
+            return y
+        class Local:
+            z: T  # E: not in scope
+        return inner(x)
+
+    type Alias = list[T]
+
+    class B[U: T]:  # E: not in scope
+        type Alias = list[T]  # E: not in scope
+        runtime_value = T
+
+        def method(self, x: T) -> U: ...  # E: not in scope
+    "#,
+);
+
+testcase!(
+    test_outer_class_param_spec_is_out_of_scope,
+    r#"
+class A[**P]:
+    def method(self, *args: P.args, **kwargs: P.kwargs) -> None: ...
+
+    class B:
+        def f(
+            self,
+            *args: P.args,  # E: Type variable `P` is not in scope
+            **kwargs: P.kwargs,  # E: Type variable `P` is not in scope
+        ) -> None: ...
+    "#,
+);
+
+testcase!(
     test_outer_function_typevar_is_in_scope,
     r#"
 from typing import Generic, TypeVar, assert_type
@@ -745,5 +870,98 @@ class Box[U: [u for u in (1, 2)]]:  # E: Expected a type form, got instance of `
 def foo[V: {k: k for k in "ab"}](v: V) -> V:  # E: Expected a type form, got instance of `dict[str, LiteralString]`
     return v
 x: [y for y in (1, 2)] = []  # E: List comprehension cannot be used in annotations
+    "#,
+);
+
+testcase!(
+    test_class_scope_fallback_to_legacy_tparam,
+    r#"
+from __future__ import annotations
+from typing import Generic, TypeVar, assert_type
+
+T = TypeVar("T")
+
+class C(Generic[T]):
+    x: T  # E: Expected a type form, got class attribute `T`
+    def get(self) -> T: ...  # E: Expected a type form, got class attribute `T`
+    T = 1
+
+def f(c: C[int]):
+    assert_type(c.x, int)
+    assert_type(c.get(), int)
+    "#,
+);
+
+testcase!(
+    test_legacy_tparam_union_with_non_type_variable,
+    r#"
+from typing import TypeVar
+
+T = TypeVar("T")
+
+def f(x: T) -> T:
+    # `T` is the type variable or `int`, so as a type it is `T | int`.
+    def inner() -> T:
+        return x
+    return inner()  # E: Returned type `int | T` is not assignable to declared return type `T`
+
+T = int
+    "#,
+);
+
+testcase!(
+    test_legacy_tparam_spelled_two_ways_in_one_signature,
+    TestEnv::one("foo", "from typing import TypeVar\nT = TypeVar('T')"),
+    r#"
+from typing import Generic, reveal_type
+import foo
+from foo import T
+
+def f(x: foo.T, y: T) -> T: ...
+
+class Base(Generic[T]): ...
+
+class C(Base[foo.T], Generic[T]): ...
+
+reveal_type(f)  # E: [T](x: T, y: T) -> T
+reveal_type(C[int]())  # E: C[int]
+    "#,
+);
+
+testcase!(
+    test_scoped_tparam_shadows_legacy_tparam_by_bound_name,
+    TestEnv::one("foo", "from typing import TypeVar\nT = TypeVar('T')"),
+    r#"
+from foo import T as U
+
+def outer(x: U) -> U:
+    def inner[T](y: T) -> T: ...
+    def inner2[U](y: U) -> U: ...  # E: shadows
+    return x
+    "#,
+);
+
+// A read of a type variable is the runtime object; only interpreting it as a type decides
+// which type parameter, if any, it names.
+testcase!(
+    test_legacy_tparam_read_is_type_variable_object,
+    r#"
+from typing import Generic, TypeVar, assert_type
+
+T = TypeVar("T")
+
+def f(x: T) -> T:
+    assert_type(T, TypeVar)
+    alias = T
+    y: list[alias] = [x]
+    assert_type(y, list[T])
+    return x
+
+class C(Generic[T]):
+    assert_type(T, TypeVar)
+    def get(self) -> T: ...
+
+def g(c: C[int]):
+    assert_type(c.get(), int)
     "#,
 );

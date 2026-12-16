@@ -2,7 +2,7 @@
 
 [package]
 name = "pyrefly_config"
-version = "1.6.0-dev.4"
+version = "1.6.0-dev.5"
 authors = ["Meta"]
 edition = "2024"
 description = "Configuration handling for Pyrefly. Internal to Pyrefly, with no stable API."
@@ -17,14 +17,15 @@ convert_case = "0.12"
 derivative = "2.2"
 dupe = "0.9.1"
 enum-iterator = "2.3.0"
-itertools = "0.15.0"
+itertools = "0.16.0"
+lsp_types = { package = "gen-lsp-types", version = "0.11.0", features = ["url"] }
 parse-display = "0.11.0"
 pyrefly_build = { path = "../pyrefly_build" }
 pyrefly_python = { path = "../pyrefly_python" }
 pyrefly_util = { path = "../pyrefly_util" }
 regex = "1.13.2"
 regex-syntax = "0.8.12"
-serde = { version = "1.0.229", features = ["derive", "rc"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = { version = "1.0.157", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
 serde_jsonrc = "0.1"
 serde_with = { version = "3.24.0", features = ["hex", "json", "macros"], default-features = false }
@@ -42,8 +43,8 @@ pulldown-cmark = "0.13.6"
 tempfile = "3.27.0"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-uv-pep440 = { version = "0.0.106", features = ["version-ranges"] }
-which = "8.0.6"
+uv-pep440 = { version = "0.0.107", features = ["version-ranges"] }
+which = "8.0.7"
 
 [lints]
 workspace = true

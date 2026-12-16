@@ -96,7 +96,7 @@ testcase!(
     r#"
 # Used to crash, see https://github.com/pyrefly-org/pyrefly/issues/490
 match None: # E: Missing cases: None
-    case {a: 1}: # E: # E: # E:
+    case {a: 1}: # E: # E:
         pass
 "#,
 );
@@ -1637,7 +1637,7 @@ def f(items: list[object]) -> None:
             case str() as inner:
                 print(inner)
             case _:
-                print(inner)  # E: `inner` is uninitialized
+                print(inner)  # E: `inner` may be uninitialized
 "#,
 );
 
@@ -2141,6 +2141,93 @@ def exhaustive(value: MyUnion) -> str:
         case "c", v:
             return "c"
     assert_type(value, Never)
+"#,
+);
+
+// https://github.com/pyrefly-org/pyrefly/issues/5840
+testcase!(
+    test_match_structural_pattern_on_object,
+    r#"
+from typing import Any, Mapping, Sequence, assert_type
+
+def mapping_pattern(value: object) -> None:
+    match value:
+        case {"id": str(x)}:
+            assert_type(x, str)
+            assert_type(value, Mapping[Any, Any])
+        case {"id": 1, **rest}:
+            assert_type(rest, dict[Any, Any])
+        case {}:
+            assert_type(value, Mapping[Any, Any])
+        case _:
+            assert_type(value, object)
+
+def sequence_pattern(value: object) -> None:
+    match value:
+        case [str(first), *rest]:
+            assert_type(first, str)
+            assert_type(value, Sequence[Any])
+        case ("a", 1):
+            assert_type(value, Sequence[Any])
+        case _:
+            assert_type(value, object)
+"#,
+);
+
+testcase!(
+    test_match_structural_pattern_narrows_like_isinstance,
+    r#"
+from typing import Any, Collection, Iterable, Mapping, Never, Sequence, Sized, assert_type, reveal_type
+
+class Base: ...
+
+def iterable(value: Iterable[int]) -> None:
+    match value:
+        case [a, b]:
+            assert_type(value, Sequence[int])
+            assert_type(a, int)
+
+def collection(value: Collection[str]) -> None:
+    match value:
+        case {"k": v}:
+            assert_type(value, Mapping[str, Any])
+
+def sized(value: Sized) -> None:
+    match value:
+        case [x]:
+            assert_type(value, Sequence[Any])
+
+def base(value: Base) -> None:
+    match value:
+        case {"k": v}:
+            reveal_type(value)  # E: revealed type: Base & Mapping[Unknown, Unknown]
+        case [x]:
+            reveal_type(value)  # E: revealed type: Base & Sequence[Unknown]
+
+def typevar[T](value: T) -> None:
+    match value:
+        case {"k": v}:
+            reveal_type(value)  # E: revealed type: Mapping[Unknown, Unknown] & T
+
+# An `Any` subject stays `Any`, so captured values are explicit `Any`s rather than implicit ones.
+def any_subject(value: Any, mixed: Any | Iterable[int]) -> None:
+    match value:
+        case [x]:
+            reveal_type(x)  # E: revealed type: Any
+        case {"k": y}:
+            reveal_type(y)  # E: revealed type: Any
+    match mixed:
+        case [z]:
+            reveal_type(mixed)  # E: revealed type: Sequence[int] | Any
+
+def str_excluded(value: str | list[int], other: str | int) -> None:
+    match value:
+        case [x]:
+            assert_type(value, list[int])
+            assert_type(x, int)
+    match other:
+        case [y]:
+            assert_type(other, Never)
 "#,
 );
 
@@ -2795,5 +2882,511 @@ def f(arg: Foo | None) -> None:
 def g(arg: Foo | None) -> None:
     if isinstance(arg, SupportsMethod):
         assert_type(arg, Never)
+"#,
+);
+
+// A class pattern covers its class only if its sub-patterns cover their attributes. A capture of
+// a sub-pattern is the attribute the sub-pattern matched, whatever value its name had before the
+// `match` statement.
+testcase!(
+    test_class_pattern_coverage_with_capture_bound_before_match,
+    r#"
+from dataclasses import dataclass
+from typing import reveal_type
+
+class Foo: ...
+class Bar: ...
+
+@dataclass
+class Pair:
+    first: Foo | Bar
+    second: Foo | Bar
+
+@dataclass
+class Other:
+    value: int
+
+def f(p: Pair | Other) -> None:
+    x = Foo()
+    y = Bar()
+    match p:
+        case Pair(Foo() as x, Bar() as y):
+            pass
+        case _:
+            reveal_type(p)  # E: revealed type: Other | Pair
+"#,
+);
+
+// A mapping pattern's `**rest` capture is always a new `dict` of the entries that the pattern does
+// not extract, with the key and value types of the mapping it matched.
+testcase!(
+    test_match_mapping_rest_is_dict,
+    r#"
+from typing import Any, Mapping, TypedDict, assert_type
+
+class Movie(TypedDict):
+    title: str
+    year: int
+
+def mapping(m: Mapping[str, int]) -> None:
+    match m:
+        case {"a": 1, **rest}:
+            assert_type(rest, dict[str, int])
+            rest["b"] = 2
+
+def object_subject(o: object) -> None:
+    match o:
+        case {**rest}:
+            assert_type(rest, dict[Any, Any])
+
+def union(u: dict[str, int] | Mapping[bytes, str] | int) -> None:
+    match u:
+        case {**rest}:
+            assert_type(rest, dict[str, int] | dict[bytes, str])
+
+def typed_dict(m: Movie) -> None:
+    match m:
+        case {"title": _, **rest}:
+            assert_type(rest, dict[str, object])
+            rest["extra"] = 1
+
+def gradual(a: Any) -> None:
+    match a:
+        case {**rest}:
+            assert_type(rest, dict[Any, Any])
+"#,
+);
+
+// A case starts on the path on which no case before it matched: the one on which a case's pattern
+// did not match, or the one on which its guard was false, after the pattern bound its captures and
+// the guard its walrus targets. The path past the statement, when no case matched, is the same.
+testcase!(
+    test_match_cases_chain,
+    r#"
+from typing import Literal, assert_type
+
+def guard_walrus(foo: int) -> None:
+    x = 0
+    match foo:
+        case 1 if not (x := 1):
+            x = 2
+        case 2:
+            assert_type(x, Literal[0, 1])
+    assert_type(x, Literal[0, 1, 2])
+
+def captures_with_failed_guard(foo: int | str) -> None:
+    y = None
+    match foo:
+        case int(y) if y > 100:
+            pass
+        case _:
+            assert_type(y, int | None)
+
+def capture_with_failed_guard(foo: int) -> None:
+    match foo:
+        case bar if bar > 100:
+            pass
+        case _:
+            assert_type(bar, int)
+
+def pattern_does_not_match(foo: tuple[int, str] | int) -> None:
+    y = None
+    match foo:
+        case (y, "bar"):
+            pass
+        case _:
+            assert_type(y, None)
+
+def rebound_subject_name() -> None:
+    x = 1
+    match x:
+        case 1 if (x := 7) == 8:
+            pass
+        case 1:
+            assert_type(x, Literal[7])
+
+def rebound_subject_name_after(foo: int | str) -> None:
+    x = foo
+    match x:
+        case int() if (x := "bar") == "baz":
+            pass
+    assert_type(x, str)
+
+class Foo:
+    a: int
+
+def capture_rebinds_subject_name(x: Foo | str) -> None:
+    match x:
+        case Foo(a=x) if x > 0:
+            assert_type(x, int)
+    assert_type(x, int | str)
+
+def alias_rebinds_subject_name(x: Foo | str) -> None:
+    match x:
+        case Foo() as x:
+            assert_type(x, Foo)
+
+def exhaustive_after_rebound_subject_name(flag: bool, y: int) -> int:
+    x = flag
+    match x:
+        case True if y > 0 and (x := 1):
+            return 1
+        case True:
+            return 2
+        case False:
+            return 0
+
+def fall_through_narrows_subject(x: int | str) -> None:
+    match x:
+        case int():
+            return
+    assert_type(x, str)
+
+def fall_through(foo: int) -> None:
+    x = None
+    match foo:
+        case 1 if (x := "bar") == "baz":
+            x = 1
+    assert_type(x, Literal["bar", 1] | None)
+
+def nested(foo: int, bar: int) -> None:
+    x = None
+    match foo:
+        case 1:
+            match bar:
+                case 2 if bar > (x := 3):
+                    x = "baz"
+            assert_type(x, Literal["baz", 3] | None)
+    assert_type(x, Literal["baz", 3] | None)
+
+def exhaustive(flag: bool) -> int:
+    x = None
+    match flag:
+        case True if (x := 1) > 2:
+            return 0
+        case True:
+            assert_type(x, Literal[1] | None)
+            return 1
+        case False:
+            assert_type(flag, Literal[False])
+            return 2
+"#,
+);
+
+// Once a case's capture or guard may have rebound the subject's name, the name no longer holds the
+// subject's value, so no pattern narrows it, until an alias or a capture of the whole subject binds
+// it to the subject's value again.
+testcase!(
+    test_match_rebound_subject_name,
+    r#"
+from typing import Literal, assert_type
+
+class Foo:
+    a: int
+
+class Bar: ...
+
+def or_pattern() -> None:
+    x = 1
+    match x:
+        case 1 if not (x := 11):
+            pass
+        case 1 | 2:
+            assert_type(x, Literal[11])
+        case _:
+            pass
+
+def or_pattern_without_rebinding(x: int) -> None:
+    match x:
+        case 1 | 2:
+            assert_type(x, Literal[1, 2])
+
+def alias_of_whole_subject(x: Foo | Bar) -> None:
+    match x:
+        case Foo(a=x) if x > 0:
+            pass
+        case Bar() as x:
+            assert_type(x, Bar)
+
+def capture_of_whole_subject(x: Foo | Bar) -> None:
+    match x:
+        case Foo(a=x) if x > 0:
+            pass
+        case x:
+            assert_type(x, Foo | Bar)
+"#,
+);
+
+// A capture binds what its sub-pattern matched, so the sub-pattern's narrows hold for it even when
+// it rebinds the subject's name, which no narrow of the subject then reaches.
+testcase!(
+    test_match_capture_into_subject_name,
+    r#"
+from typing import Literal, assert_type
+
+class Box:
+    __match_args__ = ("value",)
+    value: int | str | None
+
+class Pair:
+    __match_args__ = ("left", "right")
+    left: Box | int
+    right: list[int | str]
+
+def keyword(x: Box | int) -> None:
+    match x:
+        case Box(value=str() as x):
+            assert_type(x, str)
+
+def positional(x: Box | int) -> None:
+    match x:
+        case Box(str() as x):
+            assert_type(x, str)
+
+def in_sequence(x: Pair | int) -> None:
+    match x:
+        case Pair(_, [_, str() as x]):
+            assert_type(x, str)
+
+def in_mapping(x: dict[str, int | str] | int) -> None:
+    match x:
+        case {"k": str() as x}:
+            assert_type(x, str)
+
+def then_guard(x: Box | int) -> None:
+    match x:
+        case Box(value=str() as x) if x:
+            assert_type(x, str)
+
+def whole_subject(x: Box | int) -> None:
+    match x:
+        case Box() as x:
+            assert_type(x, Box)
+
+def fall_through() -> None:
+    x = (1, 4)
+    match x:
+        case [_, str() as x]:  # E: Case pattern can never match
+            pass
+    assert_type(x, tuple[Literal[1], Literal[4]])
+
+def fall_through_or_capture(flag: bool) -> None:
+    x = (1, 4) if flag else (1, "s")
+    match x:
+        case [_, str() as x]:
+            assert_type(x, Literal["s"])
+    assert_type(x, Literal["s"] | tuple[Literal[1], Literal[4]])
+
+def keyword_fall_through(box: Box) -> None:
+    x = box
+    match x:
+        case Box(value=str() as x):
+            pass
+    assert_type(x, Box | str)
+
+def mapping_fall_through(d: dict[str, int | str]) -> None:
+    x = d
+    match x:
+        case {"k": str() as x}:
+            pass
+    assert_type(x, dict[str, int | str] | str)
+
+def guard_fails(flag: bool) -> None:
+    x = (1, 4) if flag else (1, "s")
+    match x:
+        case [_, str() as x] if flag:
+            pass
+    assert_type(x, Literal["s"] | tuple[Literal[1], Literal[4]])
+
+def later_case(flag: bool) -> None:
+    x = (1, 4) if flag else (1, "s")
+    match x:
+        case [_, str() as x]:
+            pass
+        case [_, y]:
+            assert_type(x, tuple[Literal[1], Literal[4]])
+"#,
+);
+
+// Where a class pattern does not match, the subject's name still holds the subject's value, so a
+// capture of a part of the subject in that name does not stop the class pattern from subtracting the
+// class when its sub-patterns cover it.
+testcase!(
+    test_match_capture_into_subject_name_covers_class,
+    r#"
+from typing import assert_type
+
+class Foo:
+    __match_args__ = ("a",)
+    a: int
+
+class Bar:
+    __match_args__ = ("a",)
+    a: int | str
+
+def fall_through(x: Foo | str) -> None:
+    match x:
+        case Foo(int(x)):
+            assert_type(x, int)
+            return
+    assert_type(x, str)
+
+def or_pattern(x: Foo | Bar | str) -> None:
+    match x:
+        case Foo(int(x)) | Bar(int(x)):
+            return
+    assert_type(x, Bar | str)
+
+def guard_fails(x: Foo | str, flag: bool) -> None:
+    match x:
+        case Foo(int(x)) if flag:
+            return
+    assert_type(x, int | str)
+
+def fall_through_other_name(y: Foo | str) -> None:
+    match y:
+        case Foo(int(x)):
+            return
+    assert_type(y, str)
+
+def keyword(x: Foo | str) -> None:
+    match x:
+        case Foo(a=int() as x):
+            assert_type(x, int)
+            return
+    assert_type(x, str)
+
+def later_case(x: Foo | str) -> None:
+    match x:
+        case Foo(int(x)):
+            pass
+        case _:
+            assert_type(x, str)
+
+def exhaustive(x: Foo | str) -> int:
+    match x:
+        case Foo(int(x)):
+            return x
+        case str():
+            return 0
+"#,
+);
+
+// A guard's narrows of the subject's name narrow the subject in later cases only if the name holds
+// the subject's value: not after a capture rebinds it, nor when the guard assigns it, whose new value
+// later cases and the path past the statement see on the path on which the guard is false.
+testcase!(
+    test_match_guard_assigns_subject_name,
+    r#"
+from typing import Literal, assert_type
+
+class Box:
+    a: int
+    def __init__(self, a: int) -> None: ...
+
+def exhaustive(foo: bool) -> int:
+    x = foo
+    match x:
+        case True if not (x := 1):
+            return 1
+        case True:
+            return 2
+        case False:
+            return 0
+
+def capture(flag: bool) -> None:
+    x = 3
+    match x:
+        case 3 if (x := 11) and flag:
+            pass
+        case y:
+            assert_type(y, Literal[3])
+
+def capture_in_subject_name(flag: bool) -> None:
+    x = 3
+    match x:
+        case 3 if (x := 11) and flag:
+            pass
+        case x:
+            assert_type(x, Literal[3])
+    assert_type(x, Literal[3, 11])
+
+def alias_in_subject_name(flag: bool) -> None:
+    x = Box(3)
+    match x:
+        case Box() if (x := 11) and flag:
+            pass
+        case Box() as x:
+            assert_type(x, Box)
+
+def later_cases_see_walrus() -> None:
+    x = 1
+    match x:
+        case 1 if not (x := 11):
+            pass
+        case 1:
+            assert_type(x, Literal[11])
+    assert_type(x, Literal[11])
+
+def path_past_statement_sees_walrus() -> None:
+    x = Box(3)
+    match x:
+        case Box() if not (x := 11):
+            pass
+        case int():
+            pass
+    assert_type(x, Literal[11])
+
+def guard_after_capture(x: int | list[str], flag: bool) -> None:
+    match x:
+        case [x] if flag:
+            pass
+        case object() if isinstance(x, list):
+            pass
+        case [s]:
+            assert_type(s, str)
+
+def guard_without_rebinding(x: int | list[str]) -> None:
+    match x:
+        case object() if isinstance(x, list):
+            pass
+        case y:
+            assert_type(y, int)
+
+def class_pattern_after_walrus() -> None:
+    x = Box(2)
+    match x:
+        case Box() if not (x := 11):
+            pass
+        case Box(a=1):
+            return
+    assert_type(x, Literal[11])
+
+def class_pattern_after_walrus_in_alias() -> None:
+    x = Box(2)
+    match x:
+        case Box() as x if not (x := 11):
+            pass
+        case Box(a=1):
+            return
+    assert_type(x, Literal[11])
+
+def class_pattern_after_guard(flag: bool) -> None:
+    x = Box(2)
+    match x:
+        case Box() if flag:
+            pass
+        case Box(a=1):
+            return
+    assert_type(x, Box)
+
+# A `Box` whose guard is false matches no case.
+def failed_class_pattern(flag: bool) -> int:  # E: missing an explicit `return`
+    x = Box(3) if flag else 1
+    match x:
+        case Box() if not (x := 11):
+            return 0
+        case int():
+            return 1
 "#,
 );

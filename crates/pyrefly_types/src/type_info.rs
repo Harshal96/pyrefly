@@ -8,6 +8,7 @@
 use std::fmt;
 use std::fmt::Display;
 use std::mem;
+use std::slice;
 use std::sync::Arc;
 
 use itertools::Itertools;
@@ -26,6 +27,8 @@ use vec1::Vec1;
 
 use crate::display::TypeDisplayContext;
 use crate::env::TypeEnv;
+use crate::equality::TypeEq;
+use crate::equality::TypeEqCtx;
 use crate::facet::FacetKind;
 use crate::quantified::TypeVarLike;
 use crate::type_var::RestrictionKind;
@@ -51,6 +54,14 @@ pub enum JoinStyle<T> {
 }
 
 impl<T> JoinStyle<T> {
+    fn as_ref(&self) -> JoinStyle<&T> {
+        match self {
+            JoinStyle::SimpleMerge => JoinStyle::SimpleMerge,
+            JoinStyle::ReassignmentOf(x) => JoinStyle::ReassignmentOf(x),
+            JoinStyle::NarrowOf(x) => JoinStyle::NarrowOf(x),
+        }
+    }
+
     pub fn map<S>(&self, f: impl FnOnce(&T) -> S) -> JoinStyle<S> {
         match self {
             JoinStyle::SimpleMerge => JoinStyle::SimpleMerge,
@@ -58,18 +69,33 @@ impl<T> JoinStyle<T> {
             JoinStyle::NarrowOf(x) => JoinStyle::NarrowOf(f(x)),
         }
     }
+}
 
-    // Flat map - used for type info joins where the base in a join style may not
-    // have data in all facet subtrees.
-    fn flat_map<S>(&self, f: impl FnOnce(&T) -> Option<S>) -> JoinStyle<S> {
-        match self {
-            JoinStyle::SimpleMerge => JoinStyle::SimpleMerge,
-            JoinStyle::ReassignmentOf(x) => {
-                f(x).map_or(JoinStyle::SimpleMerge, JoinStyle::ReassignmentOf)
-            }
-            JoinStyle::NarrowOf(x) => f(x).map_or(JoinStyle::SimpleMerge, JoinStyle::NarrowOf),
-        }
+/// The flow before a join that has one: its type info, and how to get the type that a facet has in
+/// a type info that does not narrow the facet.
+pub struct JoinBase<'a> {
+    pub info: &'a TypeInfo,
+    pub facet_ty: &'a dyn Fn(&TypeInfo, &Vec1<FacetKind>) -> Type,
+}
+
+impl JoinBase<'_> {
+    /// The type of the facet at the end of `facets` in the base, which does not narrow it.
+    fn unnarrowed(&self, facets: &Vec1<FacetKind>) -> Type {
+        (self.facet_ty)(self.info, facets)
     }
+}
+
+/// The base of the join of the facets at one level of a facet tree: the base's narrows of them, if
+/// any, and the base itself.
+struct FacetsBase<'a> {
+    narrowed: Option<NarrowedFacets>,
+    flow: &'a JoinBase<'a>,
+}
+
+/// The base of the join of one facet: the base's narrow of it, if any, and the base itself.
+struct FacetBase<'a> {
+    narrowed: Option<NarrowedFacet>,
+    flow: &'a JoinBase<'a>,
 }
 
 /// The facets of a join's base that its branches wrote (assigned or deleted) since the base. In a
@@ -149,6 +175,13 @@ impl WrittenFacets {
             (Some(WrittenFacet::Below(below)), false) => (style, Some(below)),
             (None, false) => (style, None),
         }
+    }
+
+    /// Whether the branches wrote `facet` or a facet below it.
+    fn writes(&self, facet: &FacetKind) -> bool {
+        self.all
+            || (self.items && facet.invalidate_on_unknown_assignment())
+            || self.facets.contains_key(facet)
     }
 }
 
@@ -263,7 +296,7 @@ impl TypeInfo {
         union_types: &impl Fn(Vec<Type>) -> Type,
         is_subset_eq: &impl Fn(&Type, &Type) -> bool,
         env: &dyn TypeEnv,
-        join_style: JoinStyle<&TypeInfo>,
+        join_style: JoinStyle<JoinBase<'_>>,
         written: Option<&WrittenFacets>,
     ) -> Self {
         branches.retain(|branch| !branch.ty.is_never());
@@ -279,30 +312,42 @@ impl TypeInfo {
                 // concrete alternatives to it. The joins of facets do not use this rule.
                 let ty = match &join_style {
                     JoinStyle::NarrowOf(base)
-                        if matches!(base.ty, Type::Any(style) if style.is_error())
-                            && tys.iter().any(|ty| ty == &base.ty) =>
+                        if matches!(base.info.ty, Type::Any(style) if style.is_error())
+                            && tys.iter().any(|ty| ty == &base.info.ty) =>
                     {
-                        base.ty.clone()
+                        base.info.ty.clone()
                     }
                     _ => join_types(
                         tys,
                         union_types,
                         is_subset_eq,
                         env,
-                        join_style.map(|base_type_info| base_type_info.ty.clone()),
+                        join_style.map(|base| base.info.ty.clone()),
                     ),
                 };
-                let branches = facets_branches.into_iter().flatten().collect::<Vec<_>>();
+                // In a join of narrows whose writes are known, a branch without facets lacks only
+                // facets that the base can stand in for (see `NarrowedFacets::join`).
+                let branches = if matches!(join_style, JoinStyle::NarrowOf(_)) && written.is_some()
+                {
+                    facets_branches
+                        .into_iter()
+                        .map(Option::unwrap_or_default)
+                        .collect::<Vec<_>>()
+                } else {
+                    facets_branches.into_iter().flatten().collect::<Vec<_>>()
+                };
                 let facets = if branches.len() == n {
                     NarrowedFacets::join(
                         branches,
                         union_types,
                         is_subset_eq,
                         env,
-                        join_style.map(|base_type_info| {
-                            base_type_info.facets.as_ref().map(|f| f.as_ref().clone())
+                        join_style.as_ref().map(|base| FacetsBase {
+                            narrowed: base.info.facets.as_ref().map(|f| f.as_ref().clone()),
+                            flow: base,
                         }),
                         written,
+                        &[],
                     )
                 } else {
                     // at least one branch had empty facets, we should drop facets from the join
@@ -505,8 +550,22 @@ impl<'e> DisplayWith<dyn TypeEnv + 'e> for TypeInfo {
 const NARROWED_FACETS_LIMIT: usize = 50;
 
 /// The facets one level down, bounded by [NARROWED_FACETS_LIMIT].
-#[derive(Debug, Clone, PartialEq, Eq, TypeEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct NarrowedFacets(SmallMap<FacetKind, NarrowedFacet>);
+
+/// Facets are kept in the order they were narrowed in, which follows the order in which the
+/// bindings that narrow them are solved, so they compare equal in any order, as `PartialEq` does.
+impl TypeEq for NarrowedFacets {
+    fn type_eq(&self, other: &Self, ctx: &mut TypeEqCtx) -> bool {
+        self.0.len() == other.0.len()
+            && self.0.iter().all(|(facet, narrowed)| {
+                other
+                    .0
+                    .get(facet)
+                    .is_some_and(|other| narrowed.type_eq(other, ctx))
+            })
+    }
+}
 
 impl Default for NarrowedFacets {
     fn default() -> Self {
@@ -650,44 +709,68 @@ impl NarrowedFacets {
         union_types: &impl Fn(Vec<Type>) -> Type,
         is_subset_eq: &impl Fn(&Type, &Type) -> bool,
         env: &dyn TypeEnv,
-        join_style: JoinStyle<Option<NarrowedFacets>>,
+        join_style: JoinStyle<FacetsBase<'_>>,
         written: Option<&WrittenFacets>,
+        prefix: &[FacetKind],
     ) -> Option<Self> {
         match branches.len() {
             0 => None,
             1 => Some(branches.pop().unwrap()),
-            n => {
-                let first = branches[0].clone();
-                let tail = &branches[1..];
+            _ => {
+                // In a join of narrows of a base whose writes are known, a branch that lacks a
+                // facet of the base that no branch wrote holds the base's facet, since the branches
+                // only narrowed it. A branch can lack it when its value comes from an answer that a
+                // cycle computed before the facet was known, such as the first answer of a loop's
+                // head.
+                let base = match (&join_style, written) {
+                    (
+                        JoinStyle::NarrowOf(FacetsBase {
+                            narrowed: Some(base),
+                            ..
+                        }),
+                        Some(written),
+                    ) => Some((base, written)),
+                    _ => None,
+                };
+                let first = &branches[0];
                 let facets: SmallMap<_, _> = first
                     .0
-                    .into_iter()
-                    .filter_map(|(facet, narrowed_facet)| {
-                        let mut facet_branches = Vec::with_capacity(n);
-                        facet_branches.push(narrowed_facet);
-                        facet_branches
-                            .extend(tail.iter().filter_map(|facets| facets.get(&facet).cloned()));
-                        // If any map lacked this facet, we just drop it. Only join if all maps have it.
-                        if facet_branches.len() == n {
-                            let facet_style = join_style.map(|base_facets| {
-                                base_facets.as_ref().and_then(|f| f.get(&facet)).cloned()
-                            });
-                            let (facet_style, written) = match written {
-                                Some(written) => written.at(&facet, facet_style),
-                                None => (facet_style, None),
-                            };
-                            NarrowedFacet::join(
-                                facet_branches,
-                                union_types,
-                                is_subset_eq,
-                                env,
-                                facet_style,
-                                written,
-                            )
-                            .map(move |narrowed_facet| (facet, narrowed_facet))
-                        } else {
-                            None
-                        }
+                    .keys()
+                    .chain(base.iter().flat_map(|(base, _)| {
+                        base.0.keys().filter(|facet| !first.0.contains_key(*facet))
+                    }))
+                    .filter_map(|facet| {
+                        let base_facet = base.and_then(|(base, written)| {
+                            if written.writes(facet) {
+                                None
+                            } else {
+                                base.get(facet)
+                            }
+                        });
+                        // If a branch lacks this facet and the base cannot stand in for it, the
+                        // join drops it.
+                        let facet_branches = branches
+                            .iter()
+                            .map(|facets| facets.get(facet).or(base_facet).cloned())
+                            .collect::<Option<Vec<_>>>()?;
+                        let facet_style = join_style.map(|base| FacetBase {
+                            narrowed: base.narrowed.as_ref().and_then(|f| f.get(facet)).cloned(),
+                            flow: base.flow,
+                        });
+                        let (facet_style, written) = match written {
+                            Some(written) => written.at(facet, facet_style),
+                            None => (facet_style, None),
+                        };
+                        NarrowedFacet::join(
+                            facet_branches,
+                            union_types,
+                            is_subset_eq,
+                            env,
+                            facet_style,
+                            written,
+                            Vec1::from_vec_push(prefix.to_vec(), facet.clone()),
+                        )
+                        .map(|narrowed_facet| (facet.clone(), narrowed_facet))
                     })
                     .collect();
                 if facets.is_empty() {
@@ -952,8 +1035,9 @@ impl NarrowedFacet {
         union_types: &impl Fn(Vec<Type>) -> Type,
         is_subset_eq: &impl Fn(&Type, &Type) -> bool,
         env: &dyn TypeEnv,
-        join_style: JoinStyle<Option<NarrowedFacet>>,
+        join_style: JoinStyle<FacetBase<'_>>,
         written: Option<&WrittenFacets>,
+        path: Vec1<FacetKind>,
     ) -> Option<Self> {
         fn monadic_push_option<T>(acc: &mut Option<Vec<T>>, item: Option<T>) {
             match item {
@@ -981,11 +1065,11 @@ impl NarrowedFacet {
             }
         }
         let ty = ty_branches.map(|tys| {
-            let join_style = join_style.flat_map(|base_facet| {
-                base_facet.as_ref().and_then(|facet| match facet {
-                    NarrowedFacet::WithRoot(ty, _) | NarrowedFacet::Leaf(ty) => Some(ty.clone()),
-                    NarrowedFacet::WithoutRoot { .. } => None,
-                })
+            // Where the base does not narrow the facet, the facet's own type in the base is what
+            // the branches narrowed, so the join simplifies against it as a join of a name does.
+            let join_style = join_style.map(|base| match &base.narrowed {
+                Some(NarrowedFacet::WithRoot(ty, _) | NarrowedFacet::Leaf(ty)) => ty.clone(),
+                Some(NarrowedFacet::WithoutRoot { .. }) | None => base.flow.unnarrowed(&path),
             });
             join_types(tys, union_types, is_subset_eq, env, join_style)
         });
@@ -995,14 +1079,16 @@ impl NarrowedFacet {
                 union_types,
                 is_subset_eq,
                 env,
-                join_style.map(|base_facet| {
-                    base_facet.as_ref().and_then(|facet| match facet {
+                join_style.map(|base| FacetsBase {
+                    narrowed: base.narrowed.as_ref().and_then(|facet| match facet {
                         NarrowedFacet::WithRoot(_, facets)
                         | NarrowedFacet::WithoutRoot { facets, .. } => Some(facets.clone()),
                         NarrowedFacet::Leaf(_) => None,
-                    })
+                    }),
+                    flow: base.flow,
                 }),
                 written,
+                &path,
             )
         });
         match (ty, facets) {
@@ -1079,16 +1165,37 @@ fn join_types_impl(
             // If `base_ty` is a subset of a single member of the join, that member is at least
             // as precise, so keep the join. This matters when the subset check is vacuous:
             // `type[object]` is assignable to `type[C]` if `C` extends `Any`. It doesn't hold
-            // for types containing `Any`, which every type is a subset of.
+            // for a join containing `Any`, which every type is a subset of.
             let within_one_member = || {
-                !base_ty.any(Type::is_any)
-                    && !joined_ty.any(Type::is_any)
+                !joined_ty.any(Type::is_any)
                     && match &joined_ty {
                         Type::Union(u) => u.members.iter().any(|ty| is_subset_eq(&base_ty, ty)),
                         _ => true,
                     }
             };
-            if is_subset_eq(&base_ty, &joined_ty) && !within_one_member() {
+            // `Any` is a subset of every type, and every type is a subset of `Any`, so a member
+            // that is `Any` on either side matches only `Any`: with `x: Unknown | None`, branches
+            // that all narrow `x` to `Unknown` join to `Unknown`, not to the base.
+            let is_subset = if base_ty.any(Type::is_any) || joined_ty.any(Type::is_any) {
+                fn members(ty: &Type) -> &[Type] {
+                    match ty {
+                        Type::Union(u) => &u.members,
+                        _ => slice::from_ref(ty),
+                    }
+                }
+                members(&base_ty).iter().all(|base| {
+                    members(&joined_ty).iter().any(|joined| {
+                        if base.is_any() || joined.is_any() {
+                            base.is_any() && joined.is_any()
+                        } else {
+                            is_subset_eq(base, joined)
+                        }
+                    })
+                })
+            } else {
+                is_subset_eq(&base_ty, &joined_ty)
+            };
+            if is_subset && !within_one_member() {
                 base_ty
             } else {
                 joined_ty
@@ -1135,8 +1242,11 @@ mod tests {
 
     use crate::class::ClassType;
     use crate::display::tests::fake_class;
+    use crate::equality::TypeEq;
+    use crate::equality::TypeEqCtx;
     use crate::facet::FacetKind;
     use crate::test_type_env::TestTypeEnv;
+    use crate::type_info::JoinBase;
     use crate::type_info::JoinStyle;
     use crate::type_info::TypeInfo;
     use crate::type_info::WrittenFacets;
@@ -1148,6 +1258,38 @@ mod tests {
             fake_class(env, class_name, "class_defs_module", 5),
             TArgs::default(),
         ))
+    }
+
+    #[test]
+    fn test_type_eq_ignores_facet_order() {
+        let env = TestTypeEnv::new();
+        let x = || FacetKind::Attribute(Name::new_static("x"));
+        let y = || FacetKind::Attribute(Name::new_static("y"));
+        let z = || FacetKind::Attribute(Name::new_static("z"));
+        let narrowed = |order: &[Vec1<FacetKind>]| {
+            order.iter().fold(
+                TypeInfo::of_ty(fake_class_type(&env, "Foo")),
+                |info, facets| info.with_narrow(facets, fake_class_type(&env, "Bar")),
+            )
+        };
+        let xy = Vec1::from_vec_push(vec![x()], y());
+        let xz = Vec1::from_vec_push(vec![x()], z());
+        let one = narrowed(&[Vec1::new(x()), Vec1::new(y()), xy.clone(), xz.clone()]);
+        let other = narrowed(&[Vec1::new(y()), xz, Vec1::new(x()), xy]);
+        assert_ne!(
+            one.display_with(&env).to_string(),
+            other.display_with(&env).to_string(),
+            "the facets should be kept in different orders, at the top level and one level down"
+        );
+        assert!(
+            one.type_eq(&other, &mut TypeEqCtx::default()),
+            "the same facets in different orders should be equal"
+        );
+        let fewer = narrowed(&[Vec1::new(y()), Vec1::new(x())]);
+        assert!(
+            !one.type_eq(&fewer, &mut TypeEqCtx::default()),
+            "facets that differ should not be equal"
+        );
     }
 
     #[test]
@@ -1356,7 +1498,8 @@ mod tests {
 
     /// Join `branches` as narrows of `base`, with the facets in `written` written since it. Every
     /// type counts as a subset of every other, so that only the join style decides whether the join
-    /// of a facet simplifies to the base's facet.
+    /// of a facet simplifies to the base's facet. A facet that `base` does not narrow has the type
+    /// `Unnarrowed` there.
     fn join_narrows(
         env: &TestTypeEnv,
         branches: Vec<TypeInfo>,
@@ -1368,11 +1511,40 @@ mod tests {
             &|ts| Type::union(ts),
             &|_, _| true,
             env,
-            JoinStyle::NarrowOf(base),
+            JoinStyle::NarrowOf(JoinBase {
+                info: base,
+                facet_ty: &|_, _| fake_class_type(env, "Unnarrowed"),
+            }),
             Some(written),
         )
         .display_with(env)
         .to_string()
+    }
+
+    #[test]
+    fn test_type_info_join_facet_unnarrowed_in_base() {
+        let env = TestTypeEnv::new();
+        let x = || FacetKind::Attribute(Name::new_static("x"));
+        let narrowed = |class_name: &str| {
+            let mut type_info = TypeInfo::of_ty(fake_class_type(&env, "Foo"));
+            type_info.add_narrow(&Vec1::new(x()), fake_class_type(&env, class_name));
+            type_info
+        };
+        let base = TypeInfo::of_ty(fake_class_type(&env, "Foo"));
+        let branches = || vec![narrowed("Bar"), narrowed("Unnarrowed")];
+        // A facet the base does not narrow joins as a narrow of its type in the base, which a
+        // branch that leaves the facet as it was keeps.
+        assert_eq!(
+            join_narrows(&env, branches(), &base, &WrittenFacets::default()),
+            "Foo (_.x: Unnarrowed)"
+        );
+        // A written facet joins as a reassignment of its type in the base.
+        let mut written = WrittenFacets::default();
+        written.add(&Vec1::new(x()));
+        assert_eq!(
+            join_narrows(&env, branches(), &base, &written),
+            "Foo (_.x: Bar | Unnarrowed)"
+        );
     }
 
     #[test]

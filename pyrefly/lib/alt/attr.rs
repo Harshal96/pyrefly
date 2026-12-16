@@ -19,7 +19,6 @@ use pyrefly_types::callable::Params;
 use pyrefly_types::callable::PrefixParam;
 use pyrefly_types::class::Class;
 use pyrefly_types::class::ClassType;
-use pyrefly_types::class::DjangoSpecialization;
 use pyrefly_types::env::TypeEnv;
 use pyrefly_types::facet::FacetKind;
 use pyrefly_types::function::Function;
@@ -1046,11 +1045,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    /// Resolves an assignment to an attribute that was not found, which falls back to
-    /// `__setattr__`. A `None` entry is an error that has already been reported.
+    /// Resolves an assignment to an attribute that was not found on one member of the base,
+    /// which falls back to that member's `__setattr__`. A `None` entry is an error that has
+    /// already been reported.
     fn resolve_setattr(
         &self,
-        attr_base: AttributeBase,
         attr_name: &Name,
         not_found: NotFoundOn,
         range: TextRange,
@@ -1063,7 +1062,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             return vec![None];
         }
         let (setattr_found, setattr_not_found, setattr_error) = self
-            .lookup_magic_dunder_attr(attr_base, &dunder::SETATTR)
+            .lookup_magic_dunder_attr(not_found.attr_base1().to_attr_base(), &dunder::SETATTR)
             .decompose();
         let mut setters = setattr_found.into_map(|(setattr_attr, _, _)| {
             match self.resolve_get_access(attr_name, setattr_attr, range, errors, context) {
@@ -1095,15 +1094,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     fn check_delattr(
         &self,
-        attr_base: AttributeBase,
         attr_name: &Name,
-        missing_attribute: Option<NotFoundOn>,
+        not_found: NotFoundOn,
+        report_missing: bool,
         range: TextRange,
         errors: &ErrorCollector,
         context: Option<&dyn Fn() -> ErrorContext>,
     ) {
         let (delattr_found, delattr_not_found, delattr_error) = self
-            .lookup_magic_dunder_attr(attr_base, &dunder::DELATTR)
+            .lookup_magic_dunder_attr(not_found.attr_base1().to_attr_base(), &dunder::DELATTR)
             .decompose();
         for (delattr_attr, _, _) in delattr_found {
             let result = self
@@ -1131,9 +1130,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 }
             }
         }
-        if let Some(not_found) = missing_attribute
-            && !(delattr_not_found.is_empty() && delattr_error.is_empty())
-        {
+        if report_missing && !(delattr_not_found.is_empty() && delattr_error.is_empty()) {
             self.error_with_context(
                 errors,
                 range,
@@ -1174,37 +1171,48 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             TypeCheckContext::of_kind(TypeCheckKind::Attribute(attr_name.clone()))
                 .with_context(context.map(|ctx| ctx()))
         };
+        // Members of a union base often declare the attribute with the same type. Checking `got`
+        // once per distinct declared type keeps the check linear in the size of the union, even
+        // when `got` itself reads the attribute from the same union.
+        let mut checked_declared: SmallMap<Type, (Type, Type)> = SmallMap::new();
         // Map over every setter before deciding whether to narrow, so that `got` is checked
         // against all of them.
         let results = setters.into_map(|setter| match setter? {
             AttrSetter::Declared { ty, narrow } => {
-                // A value matching any branch of an `Overloaded` attribute can be assigned to it.
-                let ty = if let Type::Overloaded(branches) = &ty
-                    && let Some(branch) = branches.iter().find(|branch| match got {
-                        TypeOrExpr::Expr(got) => {
-                            let branch_errors = self.error_collector();
-                            self.expr_check(
-                                got,
-                                Some((branch, &type_check_context)),
-                                &branch_errors,
-                            );
-                            !branch_errors.has_hard()
-                        }
-                        TypeOrExpr::Type(got, _) => self.is_subset_eq(got, branch),
-                    }) {
-                    branch.clone()
-                } else {
-                    ty
-                };
-                let got_ty = match got {
-                    TypeOrExpr::Expr(got) => {
-                        self.expr_check(got, Some((&ty, &type_check_context)), errors)
-                    }
-                    TypeOrExpr::Type(got, _) => {
-                        self.check_type(got, &ty, range, errors, &type_check_context);
-                        got.clone()
-                    }
-                };
+                let (ty, got_ty) = checked_declared
+                    .entry(ty.clone())
+                    .or_insert_with(|| {
+                        // A value matching any branch of an `Overloaded` attribute can be
+                        // assigned to it.
+                        let ty = if let Type::Overloaded(branches) = &ty
+                            && let Some(branch) = branches.iter().find(|branch| match got {
+                                TypeOrExpr::Expr(got) => {
+                                    let branch_errors = self.error_collector();
+                                    self.expr_check(
+                                        got,
+                                        Some((branch, &type_check_context)),
+                                        &branch_errors,
+                                    );
+                                    !branch_errors.has_hard()
+                                }
+                                TypeOrExpr::Type(got, _) => self.is_subset_eq(got, branch),
+                            }) {
+                            branch.clone()
+                        } else {
+                            ty.clone()
+                        };
+                        let got_ty = match got {
+                            TypeOrExpr::Expr(got) => {
+                                self.expr_check(got, Some((&ty, &type_check_context)), errors)
+                            }
+                            TypeOrExpr::Type(got, _) => {
+                                self.check_type(got, &ty, range, errors, &type_check_context);
+                                got.clone()
+                            }
+                        };
+                        (ty, got_ty)
+                    })
+                    .clone();
                 let narrow_ty = match narrow {
                     AttrNarrowing::Always => Some(got_ty.clone()),
                     AttrNarrowing::Never => None,
@@ -1344,14 +1352,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             setters.push(None);
         }
         for not_found in lookup_not_found {
-            setters.extend(self.resolve_setattr(
-                attr_base.clone(),
-                attr_name,
-                not_found,
-                range,
-                errors,
-                context,
-            ));
+            setters.extend(self.resolve_setattr(attr_name, not_found, range, errors, context));
         }
         for (attr, found_on, _) in lookup_found {
             if matches!(found_on, AttributeBase1::Never) {
@@ -1370,14 +1371,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 // If the attribute is not found, we fall back to `__setattr__`
                 Attribute::GetAttr(not_found, _, _)
                 | Attribute::ModuleFallback(not_found, _, _) => {
-                    setters.extend(self.resolve_setattr(
-                        attr_base.clone(),
-                        attr_name,
-                        not_found,
-                        range,
-                        errors,
-                        context,
-                    ));
+                    setters
+                        .extend(self.resolve_setattr(attr_name, not_found, range, errors, context));
                 }
                 Attribute::Simple(_)
                     if let AttributeBase1::Module(module) = &found_on
@@ -1581,12 +1576,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             return;
         };
         let (lookup_found, lookup_not_found, lookup_error) =
-            self.lookup_attr(attr_base.clone(), attr_name).decompose();
+            self.lookup_attr(attr_base, attr_name).decompose();
         for not_found in lookup_not_found {
             self.check_delattr(
-                attr_base.clone(),
                 attr_name,
-                (!narrowed_present).then_some(not_found),
+                not_found,
+                !narrowed_present,
                 range,
                 errors,
                 context,
@@ -1602,9 +1597,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 Attribute::GetAttr(not_found, _, _)
                 | Attribute::ModuleFallback(not_found, _, _) => {
                     self.check_delattr(
-                        attr_base.clone(),
                         attr_name,
-                        (!narrowed_present).then_some(not_found),
+                        not_found,
+                        !narrowed_present,
                         range,
                         errors,
                         context,
@@ -2285,10 +2280,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         // See `lookup_magic_dunder_attr()`.
                         let metadata = self.get_metadata_for_class(class.class_object());
                         if metadata.is_new_type() {
-                            // NewType values are runtime Python objects (functions). They should behave like ordinary
-                            // objects for attribute access even though they don't expose class-level APIs such as `mro`.
+                            // At runtime, a NewType is an instance of `typing.NewType`, not a class, so it has
+                            // that instance's attributes, such as `__name__` and `__supertype__`, but not
+                            // class-level APIs such as `mro`.
                             self.lookup_attr_static1(
-                                AttributeBase1::ClassInstance(self.stdlib.object().clone()),
+                                AttributeBase1::ClassInstance(self.stdlib.new_type().clone()),
                                 attr_name,
                                 acc,
                             );
@@ -3275,6 +3271,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             Type::SpecialForm(SpecialForm::Type) => acc.push(AttributeBase1::ClassObject(
                 ClassBase::ClassDef(self.stdlib.builtins_type().clone()),
             )),
+            // Typeshed declares the other special forms as instances of `typing._SpecialForm`.
+            Type::SpecialForm(_) => acc.push(AttributeBase1::ClassInstance(
+                self.stdlib.special_form().clone(),
+            )),
             Type::Type(inner) => match *inner {
                 Type::Any(_) => acc.push(AttributeBase1::ClassObject(ClassBase::ClassDef(
                     self.stdlib.builtins_type().clone(),
@@ -3714,7 +3714,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         res: &mut Vec<AttrInfo>,
     ) {
         self.completions_class(cls.class_object(), expected_attribute_name, res);
-        if let Some(DjangoSpecialization::Queryset(queryset)) = cls.django_specialization() {
+        if let Some(queryset) = self.django_forwarded_queryset(cls) {
             let mut forwarded = Vec::new();
             self.completions_class(
                 queryset.class_object(),
@@ -3723,9 +3723,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             );
             for info in forwarded {
                 if !res.iter().any(|existing| existing.name == info.name)
-                    && self
-                        .get_django_instance_attribute(cls, &info.name)
-                        .is_some()
+                    && self.get_instance_attribute(cls, &info.name).is_some()
                 {
                     res.push(info);
                 }

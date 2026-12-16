@@ -405,6 +405,9 @@ pub struct ClassDef {
 }
 
 impl ClassDef {
+    /// `replaced_by_overlay` is whether the class is in the module beneath a partial shape-stub file
+    /// that defines the class's name. The two modules share a name, so only the partial file's
+    /// definition is the known class.
     pub fn new(
         qname: QName,
         path_index: u32,
@@ -412,8 +415,9 @@ impl ClassDef {
         is_protocol: bool,
         deprecation: Option<Box<Deprecation>>,
         has_decorators: bool,
+        replaced_by_overlay: bool,
     ) -> Self {
-        let known = if qname.parent().is_toplevel() {
+        let known = if qname.parent().is_toplevel() && !replaced_by_overlay {
             KnownClass::lookup(qname.module_name(), qname.id().as_str())
         } else {
             None
@@ -732,8 +736,12 @@ impl ClassType {
     }
 
     /// Attach the effective base of a strict subclass of a Django manager or queryset.
-    /// `Manager` and `QuerySet` themselves express their binding in their type arguments.
+    /// `Manager` and `QuerySet` themselves express their binding in their type arguments, so
+    /// `base` replaces an instance of its own class.
     pub fn with_django_base(self, base: ClassType) -> Self {
+        if self.0 == base.0 {
+            return base;
+        }
         assert!(
             !self.is(KnownClass::DjangoManager) && !self.is(KnownClass::DjangoQuerySet),
             "`Manager` and `QuerySet` do not carry a Django effective base"
@@ -743,6 +751,14 @@ impl ClassType {
             self.1
                 .with_specialization(SpecializationKind::EffectiveBase, [base.to_type()]),
         )
+    }
+
+    /// The queryset of a `Manager`, if any.
+    pub fn django_queryset(&self) -> Option<&Self> {
+        match self.django_specialization() {
+            Some(DjangoSpecialization::Queryset(queryset)) => Some(queryset),
+            _ => None,
+        }
     }
 
     /// The specialized base used for inherited members and nominal upcasts, if any.

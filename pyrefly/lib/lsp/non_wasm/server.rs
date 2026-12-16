@@ -302,6 +302,7 @@ use crate::error::baseline::StaleRowScope;
 use crate::error::baseline::write_baseline_file;
 use crate::error::collector::CollectedDiagnostic;
 use crate::error::error::Error;
+use crate::error::error::lsp_severity;
 use crate::lsp::module_helpers::to_real_path;
 use crate::lsp::non_wasm::build_system::should_requery_build_system;
 use crate::lsp::non_wasm::call_hierarchy::convert_external_references_to_incoming_calls;
@@ -392,7 +393,9 @@ use crate::state::lsp::FindDefinitionItemWithDocstring;
 use crate::state::lsp::FindPreference;
 use crate::state::lsp::ImportBehavior;
 use crate::state::lsp::LocalRefactorCodeAction;
+use crate::state::lsp::OverriddenMembers;
 use crate::state::lsp::ReferenceOptions;
+use crate::state::lsp::RenameRefusal;
 use crate::state::notebook::LspNotebook;
 use crate::state::require::Require;
 use crate::state::semantic_tokens::SemanticTokensLegends;
@@ -877,6 +880,19 @@ fn escape_glob_path(path: &Path) -> String {
         .replace('}', "[}]")
 }
 
+/// The error response for a refused rename. The editor shows its message to the user.
+fn rename_refusal_response(id: RequestId, refusal: &RenameRefusal) -> Response {
+    Response {
+        id,
+        result: None,
+        error: Some(ResponseError {
+            code: ErrorCode::InvalidRequest as i32,
+            message: refusal.to_string(),
+            data: None,
+        }),
+    }
+}
+
 /// Escape markdown special characters in a diagnostic message, preserving
 /// backtick-delimited code spans. If backticks are unbalanced (odd count),
 /// all backticks are escaped as literals instead of being treated as code
@@ -1237,6 +1253,10 @@ pub(crate) struct Server {
     files_saved_pending_baseline_prune: Mutex<HashMap<PathBuf, Arc<LspFile>>>,
     /// Last published fingerprint for unversioned file-backed workspace diagnostics.
     published_workspace_diagnostics: Mutex<HashMap<Uri, u64>>,
+    /// Last published fingerprint per config file URI, kept separate from
+    /// `published_workspace_diagnostics` so clearing workspace diagnostics does
+    /// not prevent config diagnostics from clearing.
+    published_config_diagnostics: Mutex<HashMap<Uri, u64>>,
     /// Tracks URIs (including virtual/untitled ones) to synthetic on-disk paths so we can
     /// treat them like regular files throughout the server.
     unsaved_file_tracker: UnsavedFileTracker,
@@ -2066,6 +2086,99 @@ impl Server {
         }
     }
 
+    /// Publish the config finder's errors as diagnostics on their config files, and clear the
+    /// diagnostics of config files that no longer have errors. The finder keeps the errors of the
+    /// configs that it has loaded until a config change clears it, so at each commit, the errors
+    /// describe the configs that are currently in use.
+    fn publish_config_diagnostics(&self) {
+        let mut published = self.published_config_diagnostics.lock();
+        let errors = self.state.config_finder().clone_errors();
+        if errors.is_empty() && published.is_empty() {
+            return;
+        }
+
+        // Checking a dependency loads the config file that it ships, if any. The user can't fix
+        // that config, so we don't report its errors.
+        let site_package_paths: Vec<PathBuf> = if errors.is_empty() {
+            Vec::new()
+        } else {
+            self.workspaces
+                .loaded_configs
+                .clean_and_get_configs()
+                .into_iter()
+                .flat_map(|c| {
+                    c.site_package_path_excluding_editable()
+                        .map(|p| p.canonicalize().unwrap_or_else(|_| p.absolutize()))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+
+        let source = DiagnosticSource::CommittingTransaction;
+        let mut config_diags: SmallMap<Uri, Vec<Diagnostic>> = SmallMap::new();
+        for error in errors {
+            let Some(location) = error.location() else {
+                continue;
+            };
+            let Some(severity) = error.severity().shown() else {
+                continue;
+            };
+            let canonical = location
+                .path
+                .canonicalize()
+                .unwrap_or_else(|_| location.path.absolutize());
+            let is_third_party = site_package_paths
+                .iter()
+                .any(|sp| canonical.starts_with(sp))
+                || canonical
+                    .components()
+                    .any(|c| c.as_os_str() == "site-packages" || c.as_os_str() == "dist-packages");
+            if is_third_party {
+                continue;
+            }
+            let Ok(uri) = Uri::from_file_path(location.path.absolutize()) else {
+                continue;
+            };
+            config_diags.entry(uri).or_default().push(Diagnostic {
+                range: location.range.unwrap_or_default(),
+                severity: Some(lsp_severity(severity, false)),
+                source: Some("Pyrefly".to_owned()),
+                message: error.get_message().into(),
+                data: serde_json::to_value(source).ok(),
+                ..Default::default()
+            });
+        }
+
+        let stale_uris: Vec<Uri> = published
+            .keys()
+            .filter(|uri| !config_diags.contains_key(*uri))
+            .cloned()
+            .collect();
+        for uri in stale_uris {
+            published.remove(&uri);
+            self.connection.publish_diagnostics_for_uri(
+                uri,
+                Vec::new(),
+                None,
+                source,
+                self.diagnostic_markdown_support,
+            );
+        }
+        for (uri, diags) in config_diags {
+            let fingerprint = Self::workspace_diagnostics_fingerprint(&diags);
+            if published.get(&uri) != Some(&fingerprint) {
+                published.insert(uri.clone(), fingerprint);
+                self.connection.publish_diagnostics_for_uri(
+                    uri,
+                    diags,
+                    None,
+                    source,
+                    self.diagnostic_markdown_support,
+                );
+            }
+        }
+    }
+
     fn path_for_uri(&self, uri: &Uri) -> Option<PathBuf> {
         if let Ok(path) = uri.to_file_path() {
             return Some(path);
@@ -2661,13 +2774,17 @@ impl Server {
                         let response = match self
                             .prepare_rename(&transaction, params.text_document_position_params)
                         {
-                            Ok(response) => response,
+                            Ok(Ok(range)) => new_response(x.id, Ok(Some(range))),
+                            Ok(Err(RenameRefusal::NotRenamable)) => {
+                                new_response(x.id, Ok(None::<()>))
+                            }
+                            Ok(Err(refusal)) => rename_refusal_response(x.id, &refusal),
                             Err(reason) => {
                                 telemetry_event.set_empty_response_reason(reason);
-                                None
+                                new_response(x.id, Ok(None::<()>))
                             }
                         };
-                        self.send_response(new_response(x.id, Ok(response)));
+                        self.send_response(response);
                     }
                 } else if let Some(params) = as_request::<RenameRequest>(&x) {
                     if let Some(params) = self
@@ -2679,7 +2796,7 @@ impl Server {
                             &transaction,
                             params.text_document_position_params.clone(),
                         ) {
-                            Ok(Some(_range)) => {
+                            Ok(Ok(_range)) => {
                                 if let Err(reason) = self.rename(
                                     x.id.clone(),
                                     &transaction,
@@ -2690,16 +2807,8 @@ impl Server {
                                     telemetry_event.set_empty_response_reason(reason);
                                 }
                             }
-                            Ok(None) => {
-                                self.send_response(Response {
-                                    id: x.id,
-                                    result: None,
-                                    error: Some(ResponseError {
-                                        code: ErrorCode::InvalidRequest as i32,
-                                        message: "Third-party symbols cannot be renamed".to_owned(),
-                                        data: None,
-                                    }),
-                                });
+                            Ok(Err(refusal)) => {
+                                self.send_response(rename_refusal_response(x.id, &refusal));
                             }
                             Err(reason) => {
                                 self.send_response(new_response(x.id, Ok(None::<()>)));
@@ -3223,6 +3332,7 @@ impl Server {
             open_files: OpenFiles::default(),
             files_saved_pending_baseline_prune: Mutex::new(HashMap::new()),
             published_workspace_diagnostics: Mutex::new(HashMap::new()),
+            published_config_diagnostics: Mutex::new(HashMap::new()),
             unsaved_file_tracker: UnsavedFileTracker::new(),
             indexed_configs: Mutex::new(HashSet::new()),
             indexed_workspaces: Mutex::new(HashSet::new()),
@@ -3730,6 +3840,7 @@ impl Server {
         transaction: CommittingTransaction<'a>,
         telemetry: &mut TelemetryEvent,
     ) {
+        self.publish_config_diagnostics();
         let _lens_pause = self.pause_reference_code_lenses();
         self.state.commit_transaction(transaction, Some(telemetry));
     }
@@ -3741,6 +3852,7 @@ impl Server {
         telemetry: &mut TelemetryEvent,
         default_require: Require,
     ) -> Transaction<'a> {
+        self.publish_config_diagnostics();
         let _lens_pause = self.pause_reference_code_lenses();
         self.state
             .commit_transaction_downgrade(transaction, Some(telemetry), default_require)
@@ -5505,14 +5617,10 @@ impl Server {
                                         LspFile::Notebook(notebook) => {
                                             let cell_url =
                                                 notebook.get_code_cell_url(current_cell_idx)?;
-                                            let cell_range = notebook.ruff_notebook().cell_range(
-                                                OneIndexed::from_zero_indexed(current_cell_idx),
-                                            )?;
-                                            // Exclude Ruff's synthetic newline after the cell.
-                                            let cell_range = TextRange::new(
-                                                cell_range.start(),
-                                                cell_range.end() - TextSize::new(1),
-                                            );
+                                            let cell_range =
+                                                notebook.ruff_notebook().cell_content_range(
+                                                    OneIndexed::from_zero_indexed(current_cell_idx),
+                                                )?;
                                             Some((cell_url.clone(), cell_range))
                                         }
                                         _ => None,
@@ -6058,7 +6166,7 @@ impl Server {
                 },
                 options: ReferenceOptions {
                     include_interface_declaration: false,
-                    include_overridden_references: true,
+                    overridden_members: OverriddenMembers::IncludeReferences,
                     ..ReferenceOptions::all(params.context.include_declaration)
                 },
                 activity_key,
@@ -6128,7 +6236,7 @@ impl Server {
         &self,
         transaction: &Transaction<'_>,
         params: TextDocumentPositionParams,
-    ) -> Result<Option<PrepareRenameResult>, EmptyResponseReason> {
+    ) -> Result<Result<PrepareRenameResult, RenameRefusal>, EmptyResponseReason> {
         let uri = &params.text_document.uri;
         let handle = self.make_handle_if_enabled(uri, Some(RenameRequest::METHOD.as_str()))?;
         let info = transaction

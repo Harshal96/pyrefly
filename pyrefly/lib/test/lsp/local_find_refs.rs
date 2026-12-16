@@ -17,6 +17,7 @@ use ruff_text_size::TextSize;
 use tempfile::TempDir;
 
 use crate::state::lsp::FindPreference;
+use crate::state::lsp::OverriddenMembers;
 use crate::state::lsp::ReferenceOptions;
 use crate::state::require::Require;
 use crate::state::state::State;
@@ -1110,7 +1111,7 @@ fn get_global_test_report(state: &State, handle: &Handle, position: TextSize) ->
             definition.metadata,
             TextRangeWithModule::new(definition.module, definition.definition_range),
             ReferenceOptions {
-                include_overridden_references: true,
+                overridden_members: OverriddenMembers::IncludeReferences,
                 ..ReferenceOptions::all(false)
             },
         )
@@ -1546,6 +1547,56 @@ References:
         ^^^
 7 | print(bar)
           ^^^
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
+/// Each `@overload` of a function is a reference to the same symbol as its implementation.
+#[test]
+fn overloaded_function_references() {
+    let code = r#"
+from typing import overload
+@overload
+def g(x: int) -> int: ...
+#   ^
+@overload
+def g(x: str) -> str: ...
+def g(x):
+#   ^
+    return x
+g(1)
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], |state, handle, position| {
+        get_test_report(state, handle, position, true)
+    });
+    assert_eq!(
+        r#"
+# main.py
+4 | def g(x: int) -> int: ...
+        ^
+References:
+4 | def g(x: int) -> int: ...
+        ^
+7 | def g(x: str) -> str: ...
+        ^
+8 | def g(x):
+        ^
+11 | g(1)
+     ^
+
+8 | def g(x):
+        ^
+References:
+4 | def g(x: int) -> int: ...
+        ^
+7 | def g(x: str) -> str: ...
+        ^
+8 | def g(x):
+        ^
+11 | g(1)
+     ^
 "#
         .trim(),
         report.trim(),

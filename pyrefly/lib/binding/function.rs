@@ -72,9 +72,10 @@ use crate::binding::binding::KeyAnnotation;
 use crate::binding::binding::KeyClass;
 use crate::binding::binding::KeyDecorator;
 use crate::binding::binding::KeyExpect;
-use crate::binding::binding::KeyLegacyTypeParam;
+use crate::binding::binding::KeyLegacyTypeParams;
 use crate::binding::binding::KeyUndecoratedFunction;
 use crate::binding::binding::LastStmt;
+use crate::binding::binding::LegacyTypeParamsSignature;
 use crate::binding::binding::MethodSelfKind;
 use crate::binding::binding::NNModuleRegistrations;
 use crate::binding::binding::ReturnExplicit;
@@ -83,13 +84,13 @@ use crate::binding::binding::ReturnType;
 use crate::binding::binding::ReturnTypeKind;
 use crate::binding::bindings::BindingsBuilder;
 use crate::binding::bindings::InitializationStatus;
-use crate::binding::bindings::LegacyTParamCollector;
 use crate::binding::classmethod::FunctionDecorators;
 use crate::binding::expr::Evaluation;
 use crate::binding::expr::StaticUsage;
 use crate::binding::expr::TypeExpressionContext;
 use crate::binding::expr::Usage;
 use crate::binding::pattern::match_case_always_matches;
+use crate::binding::raises::Op;
 use crate::binding::scope::FlowStyle;
 use crate::binding::scope::InstanceAttribute;
 use crate::binding::scope::MethodAttribute;
@@ -678,16 +679,19 @@ impl<'a> BindingsBuilder<'a> {
     /// A declared type is only a hint for the parameter, so a docstring type that cannot be
     /// understood is skipped instead of reported.
     ///
-    /// Legacy type variables in a docstring type are collected like those in annotations, so
-    /// they become type parameters of the function.
+    /// Legacy type variables in a docstring type become type parameters of the function, like
+    /// those in annotations. Returns the annotations that hold the docstring types, for deciding
+    /// the type parameters. A type that `__init__` reads from the class docstring is bound once
+    /// for the class, and every `__init__` that reads it shares it.
     fn bind_docstring_param_types(
         &mut self,
         x: &StmtFunctionDef,
+        func_name: &Identifier,
         class_docstring_range: Option<TextRange>,
-        legacy: &mut LegacyTParamCollector,
-    ) {
+    ) -> Vec<Idx<KeyAnnotation>> {
+        let mut types = Vec::new();
         if !self.infer_param_types_from_docstring {
-            return;
+            return types;
         }
         let docstring_ranges = Docstring::range_from_stmts(&x.body)
             .into_iter()
@@ -715,39 +719,64 @@ impl<'a> BindingsBuilder<'a> {
                 continue;
             };
             let start = range.start() + TextSize::new(declared.offset as u32);
-            // Parameters can share one declaration, as in NumPy's `x, y : int`. The type is
-            // bound once, because binding an expression creates keys that are unique to it.
+            let in_class_docstring = Some(*range) == class_docstring_range;
+            // Parameters can share one declaration, as in NumPy's `x, y : int`, and the
+            // `__init__`s of a class share the class docstring. The type is bound once, because
+            // binding an expression creates keys that are unique to it.
+            let shared_key = |expr: &Expr| KeyAnnotation::ClassDocstringType(expr.range());
             let expr = if let Some(expr) = bound_types.get(&start) {
                 expr.clone()
             } else {
                 let Ok(mut expr) = Ast::parse_expr(declared.type_text, start) else {
                     continue;
                 };
-                let mut names = Vec::new();
-                let usage = Usage::Static(
-                    StaticUsage::TypeExpression(TypeExpressionContext::Other),
-                    Evaluation::Eager,
-                );
-                if !is_simple_type_expr(&expr, &mut names)
-                    || names.into_iter().any(|x| {
-                        matches!(
-                            self.look_up_name_for_read(Hashed::new(x), &usage),
-                            NameReadInfo::NotFound
-                        )
-                    })
-                {
-                    continue;
+                if !(in_class_docstring && self.promised_idx(&shared_key(&expr)).is_some()) {
+                    let mut names = Vec::new();
+                    let usage = Usage::Static(
+                        StaticUsage::TypeExpression(TypeExpressionContext::Other),
+                        Evaluation::Eager,
+                    );
+                    if !is_simple_type_expr(&expr, &mut names)
+                        || names.into_iter().any(|x| {
+                            matches!(
+                                self.look_up_name_for_read(Hashed::new(x), &usage),
+                                NameReadInfo::NotFound
+                            )
+                        })
+                    {
+                        continue;
+                    }
+                    self.ensure_type(&mut expr, Evaluation::Eager);
+                    self.docstring_type_ranges.push(expr.range());
                 }
-                self.ensure_type(&mut expr, Some(&mut *legacy), Evaluation::Eager);
-                self.docstring_type_ranges.push(expr.range());
                 bound_types.insert(start, expr.clone());
                 expr
             };
-            self.insert_binding(
-                KeyAnnotation::Annotation(ShortIdentifier::new(name)),
-                BindingAnnotation::DocstringParam(name.id.clone(), expr),
-            );
+            let key = KeyAnnotation::Annotation(ShortIdentifier::new(name));
+            if in_class_docstring {
+                let shared = match self.promised_idx(&shared_key(&expr)) {
+                    Some(shared) => shared,
+                    None => self.insert_binding(
+                        shared_key(&expr),
+                        BindingAnnotation::DocstringParam(name.id.clone(), expr),
+                    ),
+                };
+                // The function's legacy type parameters are bound once its whole signature is.
+                let legacy_tparams =
+                    self.idx_for_promise(KeyLegacyTypeParams(ShortIdentifier::new(func_name)));
+                self.insert_binding(
+                    key,
+                    BindingAnnotation::ClassDocstringParam(name.id.clone(), shared, legacy_tparams),
+                );
+                types.push(shared);
+            } else {
+                types.push(self.insert_binding(
+                    key,
+                    BindingAnnotation::DocstringParam(name.id.clone(), expr),
+                ));
+            }
         }
+        types
     }
 
     fn to_return_annotation_with_range(
@@ -756,9 +785,9 @@ impl<'a> BindingsBuilder<'a> {
         func_name: &Identifier,
         class_key: Option<Idx<KeyClass>>,
         override_func: Option<Idx<KeyUndecoratedFunction>>,
-        tparams_builder: Option<&mut LegacyTParamCollector>,
     ) -> (TextRange, Idx<KeyAnnotation>) {
-        self.ensure_type(&mut x, tparams_builder, self.annotation_evaluation());
+        let evaluation = self.annotation_evaluation();
+        self.with_evaluated_types(|this| this.ensure_type(&mut x, evaluation));
         (
             x.range(),
             self.insert_binding(
@@ -780,18 +809,17 @@ impl<'a> BindingsBuilder<'a> {
         class_key: Option<Idx<KeyClass>>,
         class_docstring_range: Option<TextRange>,
         override_func: Option<Idx<KeyUndecoratedFunction>>,
-        usage: &mut Usage,
         parent: &NestingContext,
         def_index: FuncDefIndex,
         ignore_annotations: bool,
     ) -> (
         Option<(TextRange, Idx<KeyAnnotation>)>,
-        Vec<Idx<KeyLegacyTypeParam>>,
+        Option<Idx<KeyLegacyTypeParams>>,
     ) {
-        let tparams = x.type_params.as_mut().map(|tparams| {
+        if let Some(tparams) = x.type_params.as_mut() {
             if ignore_annotations {
-                // Type parameter names can appear in evaluated argument defaults, but their
-                // bounds, constraints, and type defaults are part of the ignored signature.
+                // Type parameter names can appear in the body, but their bounds, constraints,
+                // and type defaults are part of the ignored signature.
                 for param in &mut tparams.type_params {
                     match param {
                         TypeParam::TypeVar(param) => {
@@ -809,41 +837,70 @@ impl<'a> BindingsBuilder<'a> {
                 TParamOwner::Function(def_index),
                 func_name.range,
                 owner,
-            )
-        });
-
-        let mut legacy =
-            LegacyTParamCollector::new(tparams.is_some(), QuantifiedAnchor::Function(def_index));
+            );
+        }
 
         // We need to bind all the parameters expressions _after_ the type params, but before the parameter names,
         // which might shadow some types.
-        for (param, default) in Ast::parameters_iter_mut(&mut x.parameters) {
+        let mut parameter_annotations = Vec::new();
+        for (param, _) in Ast::parameters_iter_mut(&mut x.parameters) {
             if !ignore_annotations && let Some(annotation) = param.annotation.as_deref_mut() {
-                self.ensure_type(annotation, Some(&mut legacy), self.annotation_evaluation());
+                let evaluation = self.annotation_evaluation();
+                self.with_evaluated_types(|this| this.ensure_type(annotation, evaluation));
+                // `bind_function_param` binds the annotation under this key.
+                parameter_annotations.push(
+                    self.idx_for_promise(KeyAnnotation::Annotation(ShortIdentifier::new(
+                        &param.name,
+                    ))),
+                );
             }
-            if let Some(default) = default {
-                self.ensure_expr_opt(default.as_deref_mut(), usage);
-            }
+        }
+
+        // Types in the docstring are parameter types, so they are bound with the parameters.
+        if !ignore_annotations {
+            let types = self.bind_docstring_param_types(x, func_name, class_docstring_range);
+            parameter_annotations.extend(types);
         }
 
         let return_ann_with_range = mem::take(&mut x.returns)
             .filter(|_| !ignore_annotations)
-            .map(|e| {
-                self.to_return_annotation_with_range(
-                    *e,
+            .map(|e| self.to_return_annotation_with_range(*e, func_name, class_key, override_func));
+
+        // Only a function with annotations can have legacy type parameters. Solving resolves
+        // them in the signature and the body from its key. A body without them needs no entry,
+        // because only a class body hides the type parameters of an enclosing definition. The
+        // parameters see only the type parameters that the parameters and docstring types
+        // declare, so `P.args` needs a parameter that binds `P` (PEP 612). The rest of the
+        // signature, up to the body, sees all of them: the return annotation, comments on it and
+        // the docstring. A type that `__init__` reads from the class docstring is shared by the
+        // class's `__init__`s, so it keeps the type variables that are not in scope in the class
+        // body, and each `__init__` replaces them with its own type parameters.
+        let legacy_tparams = (!parameter_annotations.is_empty() || return_ann_with_range.is_some())
+            .then(|| {
+                self.bind_legacy_type_params(
                     func_name,
-                    class_key,
-                    override_func,
-                    Some(&mut legacy),
+                    QuantifiedAnchor::Function(def_index),
+                    x.type_params.is_some(),
+                    LegacyTypeParamsSignature::Function {
+                        parameters: parameter_annotations.into_boxed_slice(),
+                        returns: return_ann_with_range.map(|(_, idx)| idx),
+                    },
                 )
             });
-
-        if !ignore_annotations {
-            self.bind_docstring_param_types(x, class_docstring_range, &mut legacy);
+        if let Some(legacy_tparams) = legacy_tparams {
+            let docstring_len = usize::from(Docstring::range_from_stmts(&x.body).is_some());
+            let body = &x.body[docstring_len..];
+            let signature_end = body
+                .first()
+                .map_or(x.range.end(), |stmt| stmt.range().start());
+            self.record_signature_scope(x.parameters.range, legacy_tparams, true);
+            self.record_signature_scope(
+                TextRange::new(x.parameters.range.end(), signature_end),
+                legacy_tparams,
+                false,
+            );
+            self.record_body_scope(body, None, Some(legacy_tparams));
         }
-
-        self.add_name_definitions(&legacy);
-        let legacy_tparams = legacy.lookup_keys();
         (return_ann_with_range, legacy_tparams)
     }
 
@@ -1088,6 +1145,7 @@ impl<'a> BindingsBuilder<'a> {
                         implicit_return,
                         yields: yield_keys,
                         yield_froms: yield_from_keys,
+                        is_generator,
                     }
                 }
                 (None, _, _) => {
@@ -1441,18 +1499,33 @@ impl<'a> BindingsBuilder<'a> {
             (decorators.is_override && class_key.is_some()).then_some(undecorated_idx);
         debug_assert!(override_func.is_none() || class_key.is_some());
 
-        self.scopes.push(Scope::annotation(x.range, false));
+        // Python evaluates a function's defaults in the scope around it, after its decorators and
+        // before its annotations, and its annotations there too when they are evaluated eagerly and
+        // the function has no type parameters. So those are bound before the annotation scope is
+        // entered, as the expressions of a statement there are.
+        for (_, default) in Ast::parameters_iter_mut(&mut x.parameters) {
+            if let Some(default) = default {
+                self.ensure_expr_opt(default.as_deref_mut(), def_idx.usage());
+            }
+        }
+        let header_in_annotation_scope =
+            x.type_params.is_some() || !matches!(self.annotation_evaluation(), Evaluation::Eager);
+        if header_in_annotation_scope {
+            self.scopes.push(Scope::annotation(x.range));
+        }
         let (return_ann_with_range, legacy_tparams) = self.function_header(
             &mut x,
             &func_name,
             class_key,
             class_docstring_range,
             override_func,
-            def_idx.usage(),
             parent,
             func_def_index,
             decorators.has_no_type_check,
         );
+        if !header_in_annotation_scope {
+            self.scopes.push(Scope::annotation(x.range));
+        }
 
         let docstring_range = Docstring::range_from_stmts(x.body.as_slice());
         let calls_super_method = SuperMethodCallFinder::find(&func_name.id, &x.body);
@@ -1477,6 +1550,7 @@ impl<'a> BindingsBuilder<'a> {
         self.scopes
             .record_self_assignments_if_applicable(self_assignments);
         self.record_classmethod_function(undecorated_idx, decorators.decorator_kind, receiver_uses);
+        let is_decorated = !decorators.decorators.is_empty();
         let undecorated_idx = self.insert_binding_idx(
             undecorated_idx,
             BindingUndecoratedFunction {
@@ -1488,7 +1562,7 @@ impl<'a> BindingsBuilder<'a> {
                 calls_super_method,
                 class_key,
                 decorators: decorators.decorators,
-                legacy_tparams: legacy_tparams.into_boxed_slice(),
+                legacy_tparams,
                 parent: parent.dupe(),
                 // The solver validates a type-level DSL function by inferring expressions in
                 // its body, which only have bindings if the body was bound.
@@ -1515,6 +1589,10 @@ impl<'a> BindingsBuilder<'a> {
             );
         }
 
+        // The decorators are applied once the function is created, before its name is bound.
+        if is_decorated {
+            self.scopes.raise_point(Op::Decorator);
+        }
         self.bind_current_as(
             &func_name,
             def_idx,

@@ -15,6 +15,7 @@ use pyrefly_python::module::Module;
 use pyrefly_python::short_identifier::ShortIdentifier;
 use pyrefly_types::facet::UnresolvedFacetChain;
 use pyrefly_types::facet::UnresolvedFacetKind;
+use pyrefly_types::type_info::JoinStyle;
 use pyrefly_types::types::Type;
 use pyrefly_util::assert_words;
 use pyrefly_util::display::DisplayWith;
@@ -41,12 +42,14 @@ use ruff_python_ast::comparable::ComparableExpr;
 use ruff_python_ast::name::Name;
 use ruff_text_size::Ranged;
 use ruff_text_size::TextRange;
+use ruff_text_size::TextSize;
 use starlark_map::small_map::Entry;
 use starlark_map::small_map::SmallMap;
 use starlark_map::small_set::SmallSet;
 use vec1::Vec1;
 
 use crate::binding::binding::Binding;
+use crate::binding::binding::BranchInfo;
 use crate::binding::binding::Key;
 use crate::binding::bindings::BindingsBuilder;
 use crate::binding::polars::PolarsMutationKind;
@@ -93,6 +96,8 @@ pub(crate) enum AtomicNarrowOp {
     NotHasAttr(Name),
     GetAttr(Name, Option<Box<Expr>>),
     NotGetAttr(Name, Option<Box<Expr>>),
+    // In these four ops, the `Type` is the `T` in the call's `TypeGuard[T]` or `TypeIs[T]` return
+    // type. Only the solver creates them, when it resolves a `Call` op.
     TypeGuard(Type, Arguments),
     NotTypeGuard(Type, Arguments),
     TypeIs(Type, Arguments),
@@ -130,6 +135,11 @@ pub(crate) enum AtomicNarrowOp {
     /// operation widens the name again. In a position where the whole test is known to have
     /// passed, such as the body of `if u and (u := str(u)):`, this restores the assigned type.
     WalrusValue(Idx<Key>),
+    /// Intersect with a branch value only when the original guard has a stable value test.
+    GuardedValue {
+        guard: Idx<Key>,
+        value: Idx<Key>,
+    },
     /// Narrowing for sequence pattern matching - confirms the subject is a sequence type
     IsSequence,
     /// Negation of IsSequence - confirms the subject is NOT a sequence type
@@ -165,6 +175,29 @@ pub(crate) enum NarrowOp {
     Atomic(Option<FacetSubject>, AtomicNarrowOp),
     And(Vec<NarrowOp>),
     Or(Vec<NarrowOp>),
+    /// A narrow that a condition stored in a name makes, read where the name's value is a join
+    /// that holds the condition on one of its branches (see `JoinBranchNarrow`).
+    JoinBranch(Box<JoinBranchNarrow>),
+}
+
+/// The narrow `op` of the condition that the branches of the `Binding::Phi` at `phi` whose values
+/// are `branches` hold, which applies only where one of them is live and no other branch of the
+/// join is, and narrows nothing otherwise.
+#[derive(Clone, Debug)]
+pub(crate) struct JoinBranchNarrow {
+    pub(crate) phi: Idx<Key>,
+    pub(crate) branches: Box<[Idx<Key>]>,
+    pub(crate) op: NarrowOp,
+}
+
+impl JoinBranchNarrow {
+    fn map(&self, f: impl FnOnce(&NarrowOp) -> NarrowOp) -> NarrowOp {
+        NarrowOp::JoinBranch(Box::new(Self {
+            phi: self.phi,
+            branches: self.branches.clone(),
+            op: f(&self.op),
+        }))
+    }
 }
 
 impl NarrowOp {
@@ -197,6 +230,7 @@ impl NarrowOp {
                     | AtomicNarrowOp::IsFalsy
                     | AtomicNarrowOp::MatchSubjectElement(_, _)
                     | AtomicNarrowOp::WalrusValue(_)
+                    | AtomicNarrowOp::GuardedValue { .. }
                     | AtomicNarrowOp::Placeholder
             ),
             Self::And(ops) | Self::Or(ops) => ops.iter().all(Self::is_plain_root),
@@ -292,6 +326,9 @@ impl DisplayWith<Module> for AtomicNarrowOp {
                 write!(f, "MatchSubjectElement({subject:?}, {index})")
             }
             AtomicNarrowOp::WalrusValue(value) => write!(f, "WalrusValue({value:?})"),
+            AtomicNarrowOp::GuardedValue { guard, value } => {
+                write!(f, "GuardedValue({guard:?}, {value:?})")
+            }
             AtomicNarrowOp::IsNotSequence => write!(f, "IsNotSequence"),
             AtomicNarrowOp::IsMapping => write!(f, "IsMapping"),
             AtomicNarrowOp::IsNotMapping => write!(f, "IsNotMapping"),
@@ -340,6 +377,7 @@ impl DisplayWith<Module> for NarrowOp {
                     commas_iter(|| ops.iter().map(|op| op.display_with(ctx)))
                 )
             }
+            Self::JoinBranch(narrow) => write!(f, "JoinBranch({})", narrow.op.display_with(ctx)),
         }
     }
 }
@@ -449,6 +487,7 @@ impl AtomicNarrowOp {
             Self::Placeholder => None,
             Self::MatchSubjectElement(_, _) => None,
             Self::WalrusValue(_) => None,
+            Self::GuardedValue { .. } => None,
             Self::ClassCoverageGate(_) | Self::ClassCoverageGateNeg(_) => None,
         }
     }
@@ -505,6 +544,7 @@ impl AtomicNarrowOp {
             Self::Placeholder => Self::Placeholder,
             // Element projections apply only within the current case.
             Self::MatchSubjectElement(_, _) => Self::Placeholder,
+            Self::GuardedValue { .. } => Self::Placeholder,
             // Whether the test passed or failed, an evaluated walrus has assigned its value.
             Self::WalrusValue(value) => Self::WalrusValue(*value),
             Self::ClassCoverageGate(ks) => Self::ClassCoverageGateNeg(ks.clone()),
@@ -624,6 +664,7 @@ impl NarrowOp {
                     Some(parts.join(" or "))
                 }
             }
+            Self::JoinBranch(narrow) => narrow.op.as_python_snippet(base_name, snippet),
         }
     }
 
@@ -642,6 +683,7 @@ impl NarrowOp {
             }
             Self::And(ops) => Self::Or(ops.map(|op| op.negate())),
             Self::Or(ops) => Self::And(ops.map(|op| op.negate())),
+            Self::JoinBranch(narrow) => narrow.map(Self::negate),
         }
     }
 
@@ -652,6 +694,7 @@ impl NarrowOp {
         match self {
             Self::Atomic(Some(facet_subject), _) => facet_subject.allow_never_collapse = true,
             Self::Atomic(None, _) => {}
+            Self::JoinBranch(narrow) => narrow.op.set_allow_never_collapse(),
             Self::And(ops) | Self::Or(ops) => {
                 for op in ops.iter_mut() {
                     op.set_allow_never_collapse();
@@ -666,6 +709,7 @@ impl NarrowOp {
         match self {
             Self::Atomic(_, AtomicNarrowOp::Placeholder) => true,
             Self::Atomic(..) => false,
+            Self::JoinBranch(narrow) => narrow.op.is_placeholder(),
             Self::And(ops) => ops.iter().all(Self::is_placeholder),
             Self::Or(ops) => ops.iter().any(Self::is_placeholder),
         }
@@ -759,6 +803,7 @@ impl NarrowOp {
             }
             Self::And(ops) => Self::And(ops.map(|op| op.for_subject(subject))),
             Self::Or(ops) => Self::Or(ops.map(|op| op.for_subject(subject))),
+            Self::JoinBranch(narrow) => narrow.map(|op| op.for_subject(subject)),
         }
     }
 
@@ -829,6 +874,10 @@ impl NarrowOp {
                         .map(|prop| Self::Atomic(prop, op.clone())),
                 },
             },
+            Self::JoinBranch(narrow) => {
+                let op = narrow.op.rebase_onto_subject(subject)?;
+                Some(narrow.map(|_| op))
+            }
             Self::And(ops) => {
                 // Note that for `And`, we drop any operations not relevant to the subject
                 // but keep the remainder.
@@ -913,6 +962,8 @@ impl NarrowOp {
         match self {
             Self::Atomic(None, op) => op.is_same_value_test(test),
             Self::Atomic(Some(_), _) => false,
+            // The branch may not be the only live one, where the op narrows nothing.
+            Self::JoinBranch(_) => false,
             Self::And(ops) => ops.iter().any(|op| op.implies(test)),
             Self::Or(ops) => !ops.is_empty() && ops.iter().all(|op| op.implies(test)),
         }
@@ -1082,7 +1133,7 @@ impl NarrowOps {
             .0
     }
 
-    fn and(&mut self, name: Name, op: NarrowOp, range: TextRange) {
+    pub(crate) fn and(&mut self, name: Name, op: NarrowOp, range: TextRange) {
         let existing_op = self.get_or_placeholder(name, range);
         existing_op.and(op)
     }
@@ -1180,6 +1231,97 @@ impl NarrowOps {
         Self::from_expr_helper(builder, test, SmallSet::new())
     }
 
+    /// The narrows of one comparison, `left cmp_op right`: of `left`, or of the argument of a
+    /// `len()`, `type()` or `getattr()` call in `left`, and, for a string literal `in` a mapping,
+    /// of the mapping.
+    fn from_comparison(
+        builder: &BindingsBuilder,
+        left: &Expr,
+        cmp_op: CmpOp,
+        right: &Expr,
+    ) -> Self {
+        let mut left = left;
+        // If the left expression is a call to `getattr()` we store attribute name and default
+        let mut getattr_name = None;
+        let mut special_export = None;
+        // If the left expression is a call to `len()` or `type()`, we're narrowing the first argument
+        if let Expr::Call(ExprCall {
+            func, arguments, ..
+        }) = left
+            && arguments.args.len() == 1
+            && arguments.keywords.is_empty()
+        {
+            special_export = builder.as_special_export(func);
+            if matches!(
+                special_export,
+                Some(SpecialExport::Len | SpecialExport::BuiltinsType)
+            ) {
+                left = &arguments.args[0];
+            }
+        }
+        // If we have something like `getattr(x, "attr") != None` or `getattr(x, "attr", None) is not None`
+        // we can perform a `hasattr(x, "attr")` narrow.
+        if let Expr::Call(ExprCall {
+            func, arguments, ..
+        }) = left
+            && arguments.keywords.is_empty()
+            && (arguments.args.len() == 2
+                || (arguments.args.len() == 3 && matches!(arguments.args[2], Expr::NoneLiteral(_))))
+            && let Expr::StringLiteral(ExprStringLiteral { value, .. }) = &arguments.args[1]
+        {
+            special_export = builder.as_special_export(func);
+            if matches!(special_export, Some(SpecialExport::GetAttr)) {
+                left = &arguments.args[0];
+                getattr_name = Some(Name::new(value.to_string()));
+            }
+        }
+        let range = right.range();
+        let op = match (cmp_op, special_export) {
+            (CmpOp::Is | CmpOp::Eq, Some(SpecialExport::BuiltinsType)) => {
+                AtomicNarrowOp::TypeEq(right.clone())
+            }
+            (CmpOp::IsNot | CmpOp::NotEq, Some(SpecialExport::BuiltinsType)) => {
+                AtomicNarrowOp::TypeNotEq(right.clone())
+            }
+            (CmpOp::IsNot | CmpOp::NotEq, Some(SpecialExport::GetAttr))
+                if matches!(right, Expr::NoneLiteral(_))
+                    && let Some(attr) = &getattr_name =>
+            {
+                AtomicNarrowOp::HasAttr(attr.clone())
+            }
+            (_, Some(SpecialExport::GetAttr)) => return Self::new(),
+            (CmpOp::Is, None) => AtomicNarrowOp::Is(right.clone()),
+            (CmpOp::IsNot, None) => AtomicNarrowOp::IsNot(right.clone()),
+            (CmpOp::Eq, Some(SpecialExport::Len)) => AtomicNarrowOp::LenEq(right.clone()),
+            (CmpOp::NotEq, Some(SpecialExport::Len)) => AtomicNarrowOp::LenNotEq(right.clone()),
+            (CmpOp::Gt, Some(SpecialExport::Len)) => AtomicNarrowOp::LenGt(right.clone()),
+            (CmpOp::GtE, Some(SpecialExport::Len)) => AtomicNarrowOp::LenGte(right.clone()),
+            (CmpOp::Lt, Some(SpecialExport::Len)) => AtomicNarrowOp::LenLt(right.clone()),
+            (CmpOp::LtE, Some(SpecialExport::Len)) => AtomicNarrowOp::LenLte(right.clone()),
+            (CmpOp::Eq, _) => AtomicNarrowOp::Eq(right.clone()),
+            (CmpOp::NotEq, _) => AtomicNarrowOp::NotEq(right.clone()),
+            (CmpOp::Gt, None) => AtomicNarrowOp::Gt(right.clone()),
+            (CmpOp::GtE, None) => AtomicNarrowOp::Gte(right.clone()),
+            (CmpOp::Lt, None) => AtomicNarrowOp::Lt(right.clone()),
+            (CmpOp::LtE, None) => AtomicNarrowOp::Lte(right.clone()),
+            (CmpOp::In | CmpOp::NotIn, None)
+                if let Expr::StringLiteral(ExprStringLiteral { value: key, .. }) = left =>
+            {
+                let key = Name::new(key.to_string());
+                let op = if cmp_op == CmpOp::In {
+                    AtomicNarrowOp::HasKey(key)
+                } else {
+                    AtomicNarrowOp::NotHasKey(key)
+                };
+                return Self::from_single_narrow_op(right, op, range);
+            }
+            (CmpOp::In, None) => AtomicNarrowOp::In(right.clone()),
+            (CmpOp::NotIn, None) => AtomicNarrowOp::NotIn(right.clone()),
+            _ => return Self::new(),
+        };
+        Self::from_single_narrow_op(left, op, range)
+    }
+
     fn from_expr_helper<'a>(
         builder: &BindingsBuilder,
         test: Option<&'a Expr>,
@@ -1195,156 +1337,40 @@ impl NarrowOps {
                 ops: cmp_ops,
                 operands,
             }) => {
-                // If the left expression is a call to `len()` or `getattr()`, we're narrowing the first argument
-                let mut left = &operands[0];
-                // If the left expression is a call to `getattr()` we store attribute name and default
-                let mut getattr_name = None;
-                let mut special_export = None;
-                if let Expr::Call(ExprCall {
-                    func, arguments, ..
-                }) = left
-                    && arguments.args.len() == 1
-                    && arguments.keywords.is_empty()
-                {
-                    special_export = builder.as_special_export(func);
-                    if matches!(
-                        special_export,
-                        Some(SpecialExport::Len | SpecialExport::BuiltinsType)
-                    ) {
-                        left = &arguments.args[0];
-                    }
-                }
-                // If we have something like `getattr(x, "attr") != None` or `getattr(x, "attr", None) is not None`
-                // we can perform a `hasattr(x, "attr")` narrow.
-                if let Expr::Call(ExprCall {
-                    func, arguments, ..
-                }) = left
-                    && arguments.keywords.is_empty()
-                    && (arguments.args.len() == 2
-                        || (arguments.args.len() == 3
-                            && matches!(arguments.args[2], Expr::NoneLiteral(_))))
-                    && let Expr::StringLiteral(ExprStringLiteral { value, .. }) = &arguments.args[1]
-                {
-                    special_export = builder.as_special_export(func);
-                    if matches!(special_export, Some(SpecialExport::GetAttr)) {
-                        left = &arguments.args[0];
-                        getattr_name = Some(Name::new(value.to_string()));
-                    }
-                }
-                // This represents the LHS of whatever comparison operation we're currently on
-                // For `a <= b < c`, this will be `b` for `b < c`
-                let mut curr_left = left;
-                // Generated narrows normally apply to the leftmost expression of the comparison
-                // Narrows that affect other expressions are stored here
-                let mut rhs_narrows = Vec::new();
-                let mut ops = cmp_ops
-                    .iter()
-                    .zip(&operands[1..])
-                    .filter_map(|(cmp_op, right)| {
-                        let range = right.range();
-                        let op = match (cmp_op, special_export) {
-                            (CmpOp::Is | CmpOp::Eq, Some(SpecialExport::BuiltinsType)) => {
-                                AtomicNarrowOp::TypeEq(right.clone())
+                // `a < b < c` is `a < b and b < c`, with `b` evaluated once, so each comparison
+                // narrows its own left operand. A comparison that narrows nothing is still a test
+                // that may fail, which `and_all` records for the names the others narrow.
+                let mut comparisons = cmp_ops.iter().enumerate().map(|(i, cmp_op)| {
+                    let right = &operands[i + 1];
+                    let mut narrow_ops =
+                        Self::from_comparison(builder, &operands[i], *cmp_op, right);
+                    // An earlier operand that `is` chains to the left operand is the same object,
+                    // and one that `is` or `==` chains to it is equal to it, so `left is right`, or
+                    // `left == right`, holds for it too: `a is b is None` narrows `a` to `None`.
+                    if matches!(cmp_op, CmpOp::Is | CmpOp::Eq) {
+                        for j in (0..i).rev() {
+                            match cmp_ops[j] {
+                                CmpOp::Is => {}
+                                CmpOp::Eq if *cmp_op == CmpOp::Eq => {}
+                                _ => break,
                             }
-                            (CmpOp::IsNot | CmpOp::NotEq, Some(SpecialExport::BuiltinsType)) => {
-                                AtomicNarrowOp::TypeNotEq(right.clone())
-                            }
-                            (CmpOp::IsNot | CmpOp::NotEq, Some(SpecialExport::GetAttr))
-                                if matches!(right, Expr::NoneLiteral(_))
-                                    && let Some(attr) = &getattr_name =>
-                            {
-                                AtomicNarrowOp::HasAttr(attr.clone())
-                            }
-                            (_, Some(SpecialExport::GetAttr)) => {
-                                return None;
-                            }
-                            (CmpOp::Is, None) => AtomicNarrowOp::Is(right.clone()),
-                            (CmpOp::IsNot, None) => AtomicNarrowOp::IsNot(right.clone()),
-                            (CmpOp::Eq, Some(SpecialExport::Len)) => {
-                                AtomicNarrowOp::LenEq(right.clone())
-                            }
-                            (CmpOp::NotEq, Some(SpecialExport::Len)) => {
-                                AtomicNarrowOp::LenNotEq(right.clone())
-                            }
-                            (CmpOp::Gt, Some(SpecialExport::Len)) => {
-                                AtomicNarrowOp::LenGt(right.clone())
-                            }
-                            (CmpOp::GtE, Some(SpecialExport::Len)) => {
-                                AtomicNarrowOp::LenGte(right.clone())
-                            }
-                            (CmpOp::Lt, Some(SpecialExport::Len)) => {
-                                AtomicNarrowOp::LenLt(right.clone())
-                            }
-                            (CmpOp::LtE, Some(SpecialExport::Len)) => {
-                                AtomicNarrowOp::LenLte(right.clone())
-                            }
-                            (CmpOp::Eq, _) => AtomicNarrowOp::Eq(right.clone()),
-                            (CmpOp::NotEq, _) => AtomicNarrowOp::NotEq(right.clone()),
-                            (CmpOp::Gt, None) => AtomicNarrowOp::Gt(right.clone()),
-                            (CmpOp::GtE, None) => AtomicNarrowOp::Gte(right.clone()),
-                            (CmpOp::Lt, None) => AtomicNarrowOp::Lt(right.clone()),
-                            (CmpOp::LtE, None) => AtomicNarrowOp::Lte(right.clone()),
-                            (CmpOp::In, None) => {
-                                if let Expr::StringLiteral(ExprStringLiteral {
-                                    value: key, ..
-                                }) = curr_left
-                                {
-                                    let rhs_narrow = NarrowOps::from_single_narrow_op(
-                                        right,
-                                        AtomicNarrowOp::HasKey(Name::new(key.to_string())),
-                                        range,
-                                    );
-                                    rhs_narrows.push(rhs_narrow);
-                                    return None;
-                                }
-                                AtomicNarrowOp::In(right.clone())
-                            }
-                            (CmpOp::NotIn, None) => {
-                                if let Expr::StringLiteral(ExprStringLiteral {
-                                    value: key, ..
-                                }) = curr_left
-                                {
-                                    let rhs_narrow = NarrowOps::from_single_narrow_op(
-                                        right,
-                                        AtomicNarrowOp::NotHasKey(Name::new(key.to_string())),
-                                        range,
-                                    );
-                                    rhs_narrows.push(rhs_narrow);
-                                    return None;
-                                }
-                                AtomicNarrowOp::NotIn(right.clone())
-                            }
-                            _ => {
-                                return None;
-                            }
-                        };
-                        curr_left = right;
-                        Some((op, range))
-                    });
-                match ops.next() {
-                    None => {
-                        let mut rhs_narrows = rhs_narrows.iter();
-                        if let Some(first) = rhs_narrows.next() {
-                            let mut narrow_ops = first.clone();
-                            for rhs_narrow in rhs_narrows {
-                                narrow_ops.and_all(rhs_narrow.clone());
-                            }
-                            narrow_ops
-                        } else {
-                            Self::new()
+                            narrow_ops.and_all(Self::from_comparison(
+                                builder,
+                                &operands[j],
+                                *cmp_op,
+                                right,
+                            ));
                         }
                     }
-                    Some((op, range)) => {
-                        let mut narrow_ops = NarrowOps::from_single_narrow_op(left, op, range);
-                        for (op, range) in ops {
-                            narrow_ops.and_all(NarrowOps::from_single_narrow_op(left, op, range));
-                        }
-                        for rhs_narrow in rhs_narrows {
-                            narrow_ops.and_all(rhs_narrow);
-                        }
-                        narrow_ops
-                    }
+                    narrow_ops
+                });
+                let mut narrow_ops = comparisons
+                    .next()
+                    .expect("a comparison has at least one operator");
+                for comparison in comparisons {
+                    narrow_ops.and_all(comparison);
                 }
+                narrow_ops
             }
             Expr::BoolOp(ExprBoolOp {
                 node_index: _,
@@ -1523,17 +1549,53 @@ impl NarrowOps {
                 if !seen.insert(name.id()) {
                     Self::new()
                 } else {
-                    // Look up the definition of `name`.
-                    let original_expr = match Self::get_original_binding(builder, name) {
-                        Some((_, Some(Binding::NameAssign(name_assign)))) => {
-                            Some(&*name_assign.expr)
-                        }
-                        _ => None,
-                    };
+                    // Look up the definition of `name`, or the branch of a join of its values that
+                    // holds a condition (see `JoinBranchNarrow`).
+                    let (original_idx, original_expr, join_branch) =
+                        match Self::get_original_binding(builder, name) {
+                            Some((idx, Some(Binding::NameAssign(name_assign)))) => {
+                                (Some(idx), Some(&*name_assign.expr), None)
+                            }
+                            Some((phi, Some(Binding::Phi(_, branches, _)))) => {
+                                match Self::condition_branches(builder, branches, &seen) {
+                                    Some((holding, idx, expr)) => {
+                                        (Some(idx), Some(expr), Some((phi, holding)))
+                                    }
+                                    None => (None, None, None),
+                                }
+                            }
+                            _ => (None, None, None),
+                        };
+                    let condition_end =
+                        original_expr.map_or(TextSize::default(), |e| e.range().end());
+                    let written_after_read =
+                        original_idx.and_then(|idx| builder.condition_writes.get(&idx));
                     let mut ops = Self::from_expr_helper(builder, original_expr, seen);
-                    ops.0.retain(|name, (op, op_range)| {
-                        Self::op_is_still_valid(builder, name, op, *op_range)
-                    });
+                    ops.0 = ops
+                        .0
+                        .into_iter()
+                        .filter_map(|(name, (op, op_range))| {
+                            let op = Self::without_stale_tests(
+                                builder,
+                                &name,
+                                op,
+                                op_range,
+                                condition_end,
+                                written_after_read.is_some_and(|names| names.contains(&name)),
+                            )?;
+                            let op = match &join_branch {
+                                Some((phi, branches)) => {
+                                    NarrowOp::JoinBranch(Box::new(JoinBranchNarrow {
+                                        phi: *phi,
+                                        branches: branches.clone(),
+                                        op,
+                                    }))
+                                }
+                                None => op,
+                            };
+                            Some((name, (op, op_range)))
+                        })
+                        .collect();
                     // Merge the narrow ops from the original definition with IsTruthy(name).
                     ops.0.insert(
                         name.id.clone(),
@@ -1582,84 +1644,315 @@ impl NarrowOps {
         Some((&comprehension.iter, op))
     }
 
+    /// The values of the branches of a join of a name's values that hold the only stored condition
+    /// among them that narrows, with that condition's binding and expression, if there is one. Two
+    /// assignments of the same test of the same values are one condition, the earlier one: its
+    /// tests hold wherever the later one's do, unless a value changes after it, which makes them
+    /// stale (see `without_stale_tests`).
+    fn condition_branches<'a>(
+        builder: &'a BindingsBuilder,
+        branches: &[BranchInfo],
+        seen: &SmallSet<&'a Name>,
+    ) -> Option<(Box<[Idx<Key>]>, Idx<Key>, &'a Expr)> {
+        let mut found: Option<(Idx<Key>, &'a Expr)> = None;
+        let mut holding = Vec::new();
+        for branch in branches {
+            let Some((idx, Some(Binding::NameAssign(name_assign)))) =
+                Self::original_binding(builder, branch.value_key)
+            else {
+                continue;
+            };
+            let expr = &*name_assign.expr;
+            match found {
+                Some((condition, _)) if condition == idx => {}
+                Some((_, earlier)) if Self::same_test(builder, earlier, expr) => {
+                    if expr.range().start() < earlier.range().start() {
+                        found = Some((idx, expr));
+                    }
+                }
+                _ => {
+                    if Self::from_expr_helper(builder, Some(expr), seen.clone())
+                        .0
+                        .is_empty()
+                    {
+                        continue;
+                    }
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some((idx, expr));
+                }
+            }
+            holding.push(branch.value_key);
+        }
+        let (idx, expr) = found?;
+        Some((holding.into_boxed_slice(), idx, expr))
+    }
+
+    /// Whether two conditions are the same test of the same values: equal expressions that test
+    /// literals and names, combined by comparisons, `and`, `or`, `not` and calls of a name, where
+    /// each name's read finds the same value and narrow in both. An attribute, an item or a call's
+    /// result can change between the two, even where the name it starts from keeps its value and
+    /// narrow, so a test of one is not the same test.
+    fn same_test(builder: &BindingsBuilder, a: &Expr, b: &Expr) -> bool {
+        /// An operand of a test: a literal, a name, or a tuple of them.
+        fn operand<'a>(expr: &'a Expr, names: &mut Vec<&'a ExprName>) -> bool {
+            match expr {
+                Expr::Name(name) => {
+                    names.push(name);
+                    true
+                }
+                Expr::Tuple(x) => x.elts.iter().all(|elt| operand(elt, names)),
+                Expr::UnaryOp(x) => operand(&x.operand, names),
+                e => Ast::is_literal(e),
+            }
+        }
+        fn test<'a>(expr: &'a Expr, names: &mut Vec<&'a ExprName>) -> bool {
+            match expr {
+                Expr::BoolOp(x) => x.values.iter().all(|value| test(value, names)),
+                Expr::UnaryOp(ExprUnaryOp {
+                    op: UnaryOp::Not,
+                    operand,
+                    ..
+                }) => test(operand, names),
+                Expr::Compare(x) => x.operands.iter().all(|other| operand(other, names)),
+                Expr::Call(x) => {
+                    matches!(&*x.func, Expr::Name(_))
+                        && operand(&x.func, names)
+                        && x.arguments.args.iter().all(|arg| operand(arg, names))
+                        && x.arguments
+                            .keywords
+                            .iter()
+                            .all(|keyword| operand(&keyword.value, names))
+                }
+                e => operand(e, names),
+            }
+        }
+        if ComparableExpr::from(a) != ComparableExpr::from(b) {
+            return false;
+        }
+        let (mut in_a, mut in_b) = (Vec::new(), Vec::new());
+        if !test(a, &mut in_a) || !test(b, &mut in_b) {
+            return false;
+        }
+        // The narrows that evaluating either condition makes, for its later operands and for the
+        // code after it, which joins its short-circuit paths again, are the same in both: the
+        // name's narrow from before them is what decides its type.
+        let made_by_a_test = |idx: Idx<Key>| {
+            let range = builder.idx_to_key(idx).range();
+            a.range().contains_range(range) || b.range().contains_range(range)
+        };
+        let before_tests = |mut idx: Idx<Key>| {
+            while made_by_a_test(idx) {
+                match builder.idx_to_binding(idx) {
+                    Some(
+                        Binding::Narrow(base, ..) | Binding::Phi(JoinStyle::NarrowOf(base), ..),
+                    ) => idx = *base,
+                    _ => break,
+                }
+            }
+            idx
+        };
+        in_a.iter().zip(&in_b).all(|(a, b)| {
+            let read = |name: &ExprName| {
+                builder
+                    .keys_at_name_read(ShortIdentifier::expr_name(name))
+                    .map(|(narrowed, value)| (before_tests(narrowed), value))
+            };
+            read(a).is_some() && read(a) == read(b)
+        })
+    }
+
+    /// The binding that defines the value `idx`, through forwards and the gates of the values
+    /// that a join takes only where their paths are live (see `Binding::Gated`).
+    fn original_binding<'a>(
+        builder: &'a BindingsBuilder,
+        mut idx: Idx<Key>,
+    ) -> Option<(Idx<Key>, Option<&'a Binding>)> {
+        loop {
+            match builder.get_original_binding(idx)? {
+                (_, Some(Binding::Gated(x))) => idx = x.1,
+                found => return Some(found),
+            }
+        }
+    }
+
     fn get_original_binding<'a>(
         builder: &'a BindingsBuilder,
         name: &ExprName,
     ) -> Option<(Idx<Key>, Option<&'a Binding>)> {
         let name = ShortIdentifier::expr_name(name);
-        builder.get_original_binding(builder.value_idx_at_name_read(name)?)
+        Self::original_binding(builder, builder.value_idx_at_name_read(name)?)
+    }
+
+    /// `op`, a narrow of `name` that a stored condition made, with each test that may no longer
+    /// hold where the condition is read replaced with the unknown test (`Placeholder`), as for an
+    /// operand of an `and` that narrows nothing. Both paths of the condition stay sound: after
+    /// `ok = x is not None and x in xs`, `ok` narrows `x` where it is true and nothing where it is
+    /// false. Returns `None` if no test still holds. The condition that made `op` ends at
+    /// `condition_end`, and `written_in_condition` says whether it assigns `name` after reading it.
+    fn without_stale_tests(
+        builder: &BindingsBuilder,
+        name: &Name,
+        op: NarrowOp,
+        op_range: TextRange,
+        condition_end: TextSize,
+        written_in_condition: bool,
+    ) -> Option<NarrowOp> {
+        let without_stale_subtests = |ops: Vec<NarrowOp>| {
+            let mut any_holds = false;
+            let ops = ops
+                .into_iter()
+                .map(|op| {
+                    match Self::without_stale_tests(
+                        builder,
+                        name,
+                        op,
+                        op_range,
+                        condition_end,
+                        written_in_condition,
+                    ) {
+                        Some(op) => {
+                            any_holds = true;
+                            op
+                        }
+                        None => NarrowOp::Atomic(None, AtomicNarrowOp::Placeholder),
+                    }
+                })
+                .collect();
+            any_holds.then_some(ops)
+        };
+        match op {
+            NarrowOp::And(ops) => without_stale_subtests(ops).map(NarrowOp::And),
+            NarrowOp::Or(ops) => without_stale_subtests(ops).map(NarrowOp::Or),
+            NarrowOp::JoinBranch(narrow) => Self::without_stale_tests(
+                builder,
+                name,
+                narrow.op.clone(),
+                op_range,
+                condition_end,
+                written_in_condition,
+            )
+            .map(|op| narrow.map(|_| op)),
+            // Writing or deleting an attribute of `name` binds `name` again, which the check sees,
+            // but deleting an item does not, so a facet is checked only if it is a chain of
+            // attributes.
+            NarrowOp::Atomic(Some(ref facet), _)
+                if !matches!(facet.origin, FacetOrigin::Direct)
+                    || facet
+                        .chain
+                        .facets()
+                        .iter()
+                        .any(|kind| !matches!(kind, UnresolvedFacetKind::Attribute(_))) =>
+            {
+                None
+            }
+            NarrowOp::Atomic(ref facet, ref atomic) => {
+                let holds = Self::op_is_still_valid(
+                    builder,
+                    name,
+                    facet.is_some(),
+                    atomic,
+                    op_range,
+                    condition_end,
+                    written_in_condition,
+                );
+                holds.then_some(op)
+            }
+        }
     }
 
     fn op_is_still_valid(
         builder: &BindingsBuilder,
         name: &Name,
-        op: &NarrowOp,
+        is_facet: bool,
+        op: &AtomicNarrowOp,
         op_range: TextRange,
+        condition_end: TextSize,
+        written_in_condition: bool,
     ) -> bool {
         // Check (1) if `op` checks a property of `name` that can't be invalidated without
         // reassigning `name` and (2) whether `name` is reassigned after `op` is computed.
         match op {
-            NarrowOp::And(ops) | NarrowOp::Or(ops) => ops
-                .iter()
-                .all(|op| Self::op_is_still_valid(builder, name, op, op_range)),
-            // A non-None facet subject means we're narrowing something like an attribute or a dict item.
-            NarrowOp::Atomic(Some(_), _) => false,
-            NarrowOp::Atomic(None, op) => match op {
-                AtomicNarrowOp::Is(..)
-                | AtomicNarrowOp::IsNot(..)
-                | AtomicNarrowOp::Eq(..)
-                | AtomicNarrowOp::NotEq(..)
-                | AtomicNarrowOp::Gt(..)
-                | AtomicNarrowOp::Gte(..)
-                | AtomicNarrowOp::Lt(..)
-                | AtomicNarrowOp::Lte(..)
-                | AtomicNarrowOp::NotGt(..)
-                | AtomicNarrowOp::NotGte(..)
-                | AtomicNarrowOp::NotLt(..)
-                | AtomicNarrowOp::NotLte(..)
-                // Technically the `__class__` attribute can be mutated, but code that does that
-                // probably isn't statically analyzable anyway.
-                | AtomicNarrowOp::IsInstance(..)
-                | AtomicNarrowOp::IsNotInstance(..)
-                | AtomicNarrowOp::IsSubclass(..)
-                | AtomicNarrowOp::IsNotSubclass(..)
-                | AtomicNarrowOp::TypeEq(..)
-                | AtomicNarrowOp::TypeNotEq(..)
-                // The len ops are only applied to tuples, which are immutable.
-                | AtomicNarrowOp::LenEq(..)
-                | AtomicNarrowOp::LenNotEq(..)
-                | AtomicNarrowOp::LenGt(..)
-                | AtomicNarrowOp::LenGte(..)
-                | AtomicNarrowOp::LenLt(..)
-                | AtomicNarrowOp::LenLte(..)
-                // Non-concrete union members are unchanged, and concrete tuple elements cannot
-                // become `None` without reassigning the subject.
-                | AtomicNarrowOp::AnyElementIsNone
-                | AtomicNarrowOp::NoElementIsNone
-                // This is technically unsafe, because it marks arbitrary TypeGuard/TypeIs results
-                // as still valid, but we need to allow this for `isinstance` and friends to work.
-                | AtomicNarrowOp::Call(..)
-                | AtomicNarrowOp::NotCall(..)
-                // The only objects that have different truthy and falsy types
-                // (True vs. False, empty vs. non-empty tuple, etc.) are immutable.
-                | AtomicNarrowOp::IsTruthy
-                | AtomicNarrowOp::IsFalsy
-                | AtomicNarrowOp::Placeholder
-                | AtomicNarrowOp::ClassCoverageGate(..)
-                | AtomicNarrowOp::ClassCoverageGateNeg(..) => {
-                    match builder.scopes.binding_idx_for_name(name) {
-                        // Make sure the last definition of `name` is before the narrowing
-                        // operation, so we know `name` hasn't been redefined post-narrowing.
-                        Some((FlowIdx::Key(idx), _)) => {
-                            builder.idx_to_key(idx).range().end() <= op_range.start()
-                        }
-                        // The loop the narrow is in may redefine the name.
-                        Some((FlowIdx::LoopHead(_), _)) => false,
-                        None => true,
+            AtomicNarrowOp::Is(..)
+            | AtomicNarrowOp::IsNot(..)
+            | AtomicNarrowOp::Eq(..)
+            | AtomicNarrowOp::NotEq(..)
+            | AtomicNarrowOp::Gt(..)
+            | AtomicNarrowOp::Gte(..)
+            | AtomicNarrowOp::Lt(..)
+            | AtomicNarrowOp::Lte(..)
+            | AtomicNarrowOp::NotGt(..)
+            | AtomicNarrowOp::NotGte(..)
+            | AtomicNarrowOp::NotLt(..)
+            | AtomicNarrowOp::NotLte(..)
+            // Technically the `__class__` attribute can be mutated, but code that does that
+            // probably isn't statically analyzable anyway.
+            | AtomicNarrowOp::IsInstance(..)
+            | AtomicNarrowOp::IsNotInstance(..)
+            | AtomicNarrowOp::IsSubclass(..)
+            | AtomicNarrowOp::IsNotSubclass(..)
+            | AtomicNarrowOp::TypeEq(..)
+            | AtomicNarrowOp::TypeNotEq(..)
+            // The len ops are only applied to tuples, which are immutable.
+            | AtomicNarrowOp::LenEq(..)
+            | AtomicNarrowOp::LenNotEq(..)
+            | AtomicNarrowOp::LenGt(..)
+            | AtomicNarrowOp::LenGte(..)
+            | AtomicNarrowOp::LenLt(..)
+            | AtomicNarrowOp::LenLte(..)
+            // Non-concrete union members are unchanged, and concrete tuple elements cannot
+            // become `None` without reassigning the subject.
+            | AtomicNarrowOp::AnyElementIsNone
+            | AtomicNarrowOp::NoElementIsNone
+            // This is technically unsafe, because it marks arbitrary TypeGuard/TypeIs results
+            // as still valid, but we need to allow this for `isinstance` and friends to work.
+            | AtomicNarrowOp::Call(..)
+            | AtomicNarrowOp::NotCall(..)
+            // The only objects that have different truthy and falsy types
+            // (True vs. False, empty vs. non-empty tuple, etc.) are immutable.
+            | AtomicNarrowOp::IsTruthy
+            | AtomicNarrowOp::IsFalsy
+            | AtomicNarrowOp::Placeholder
+            | AtomicNarrowOp::ClassCoverageGate(..)
+            | AtomicNarrowOp::ClassCoverageGateNeg(..) => {
+                // Make sure the last definition of `name` is before the narrowing operation, so
+                // we know `name` hasn't been redefined post-narrowing. A name read through all of
+                // its definitions in an enclosing scope (`Anywhere`) may be assigned after a
+                // condition outside this scope, such as one before the definition of a nested
+                // function.
+                let is_before = |idx: Option<FlowIdx>, end: TextSize| match idx {
+                    Some(FlowIdx::Key(idx)) => {
+                        let key = builder.idx_to_key(idx);
+                        key.range().end() <= end
+                            && !(matches!(key, Key::Anywhere(..))
+                                && !builder
+                                    .scopes
+                                    .current_scope_range()
+                                    .contains_range(op_range))
                     }
+                    // The loop the narrow is in may redefine the name.
+                    Some(FlowIdx::LoopHead(_)) => false,
+                    None => true,
+                };
+                if !is_facet {
+                    return is_before(
+                        builder.scopes.binding_idx_for_name(name).map(|(idx, _)| idx),
+                        op_range.start(),
+                    );
                 }
-                _ => false,
-            },
+                // A test of an attribute of `name` is stale once `name`, the attribute, or an
+                // attribute before it in the chain is written after the test. Within the condition
+                // the only writes are walruses, which assign names, and the binder records which
+                // names the condition writes after first reading them (`condition_writes`): the
+                // condition's own merges and narrows of `name` bind after the test without writing
+                // it, so its bindings alone cannot tell. After the condition, an attribute is
+                // written through a narrow of `name`, so its latest narrow, as well as its value,
+                // must come before the condition ends.
+                !written_in_condition
+                    && is_before(builder.scopes.current_idx_for_name(name), condition_end)
+            }
+            _ => false,
         }
     }
 }

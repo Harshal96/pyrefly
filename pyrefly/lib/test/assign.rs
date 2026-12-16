@@ -5,6 +5,8 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use pyrefly_python::sys_info::PythonVersion;
+
 use crate::test::util::TestEnv;
 use crate::testcase;
 
@@ -799,6 +801,249 @@ from typing import assert_type, Literal
 (x := True)
 assert_type(x, Literal[True])
     "#,
+);
+
+// A walrus anywhere in a statement that the binder binds in the scope defines its target there:
+// in every test of an `if` statement, in a `case` guard, in an augmented assignment's target, in
+// an annotation, and in a lambda's defaults. A read before any of them sees all of them.
+testcase!(
+    test_walrus_definitions_seen_by_read_before_them,
+    r#"
+from typing import Literal, assert_type
+
+def check() -> bool: ...
+
+def f(flag: bool, subject: object, items: dict[int, int]) -> None:
+    assert_type(a, bool | Literal[2])  # E: `a` is uninitialized
+    assert_type(b, bool | Literal[2])  # E: `b` is uninitialized
+    assert_type(c, bool | Literal[2])  # E: `c` is uninitialized
+    assert_type(d, type[int] | Literal[2])  # E: `d` is uninitialized
+    assert_type(e, bool | Literal[2])  # E: `e` is uninitialized
+    if flag:
+        pass
+    elif (a := check()):
+        pass
+    match subject:
+        case int() if (b := check()):
+            pass
+    items[(c := check())] += 1
+    value: (d := int) = 1
+    callback = lambda x=(lambda y=(e := check()): y): x
+    a = 2
+    b = 2
+    c = 2
+    d = 2
+    e = 2
+"#,
+);
+
+// Python evaluates a function's defaults in the scope enclosing it, before the function is defined,
+// after its decorators; and a class's bases and keywords likewise when it has no type parameters.
+// A walrus operator there assigns in that scope.
+testcase!(
+    test_walrus_in_definition_header_assigns_in_enclosing_scope,
+    r#"
+from typing import Literal, assert_type
+
+def check() -> bool: ...
+def decorate(f: object) -> object: ...
+class Base:
+    def __init_subclass__(cls, flag: int = 0) -> None: ...
+
+def positional_and_keyword_only() -> None:
+    x = 0
+    def g(a: int = (x := 1), *, b: int = (x := 2)) -> None: ...
+    assert_type(x, Literal[2])
+
+def after_decorator() -> None:
+    x = 0
+    @(decorate if (x := check()) else decorate)
+    def g(a: int = (x := 3)) -> None: ...
+    assert_type(x, Literal[3])
+
+def only_binding() -> None:
+    def g(a: int = (y := 4)) -> None: ...
+    assert_type(y, Literal[4])
+
+def in_comprehension() -> None:
+    x = 0
+    def g(a: list[int] = [(x := 5) for _ in range(3)]) -> None: ...
+    assert_type(x, Literal[5])
+
+def generic_function() -> None:
+    x = 0
+    def g[T](a: T | int = (x := 6)) -> None: ...
+    assert_type(x, Literal[6])
+
+def class_keyword() -> None:
+    x = 0
+    class C(Base, flag=(x := 7)): ...
+    assert_type(x, Literal[7])
+
+x = 0
+def module_level(a: int = (x := 8)) -> None: ...
+assert_type(x, Literal[8])
+"#,
+);
+
+// A definition's defaults, annotations and bases are read in the class body around it, which looks
+// up a name it cannot find as an attribute of the class, so with an `Any` base nothing is reported.
+testcase!(
+    test_definition_header_reads_in_class_body_with_any_base,
+    r#"
+from typing import Any
+
+AnyBase: Any = object
+
+class Lenient(AnyBase):
+    value = missing_value
+    def method(self, a: int = missing_default) -> None: ...
+    class Nested(MissingBase): ...
+
+class Strict:
+    value = missing_value  # E: Could not find name `missing_value`
+    def method(self, a: int = missing_default) -> None: ...  # E: Could not find name `missing_default`
+    class Nested(MissingBase): ...  # E: Could not find name `MissingBase`
+"#,
+);
+
+// A conditional expression is not a type, so its test is an expression, whose strings are not
+// forward references.
+testcase!(
+    test_conditional_expression_in_definition_header,
+    r#"
+import sys
+
+def check() -> bool: ...
+
+class Big: ...
+class Little: ...
+
+class Chosen(Big if sys.byteorder == "little" else Little): ...  # E: Invalid expression form for base class
+def annotated(a: int if check() else str) -> None: ...  # E: If expression cannot be used in annotations
+"#,
+);
+
+// The defaults of definitions at a module's top level are read there, so a possibly uninitialized
+// name is reported once, as for two statements reading it.
+testcase!(
+    test_possibly_uninitialized_name_in_two_module_level_defaults,
+    r#"
+def check() -> bool: ...
+
+if check():
+    value = 1
+
+def first(a: object = value) -> None: ...  # E: `value` may be uninitialized
+def second(a: object = value) -> None: ...
+"#,
+);
+
+// A walrus in a branch of a header expression assigns only on the paths that run the branch, as in
+// a statement's expression.
+testcase!(
+    test_walrus_in_branch_of_definition_header,
+    r#"
+from typing import Literal, assert_type
+
+def check() -> bool: ...
+flag = check()
+
+def short_circuit_and() -> None:
+    x = 0
+    def g(a: object = (flag and (x := 1))) -> None: ...
+    assert_type(x, Literal[0, 1])
+
+def short_circuit_and_only_binding() -> None:
+    def g(a: object = (flag and (y := 2))) -> None: ...
+    assert_type(y, Literal[2])  # E: `y` may be uninitialized
+
+def short_circuit_or() -> None:
+    x = 0
+    def g(a: object = (flag or (x := 3))) -> None: ...
+    assert_type(x, Literal[0, 3])
+
+def conditional() -> None:
+    x = 0
+    def g(a: object = ((x := 4) if (x := check()) else (x := 6))) -> None: ...
+    assert_type(x, Literal[4, 6])
+
+def class_keyword() -> None:
+    x = 0
+    class C(metaclass=(type if (flag and (x := check())) else type)): ...
+    assert_type(x, Literal[0] | bool)
+"#,
+);
+
+// A definition in a `finally` body assigns the targets of the walruses in its header in the
+// enclosing scope, which the path past the `try` statement sees.
+testcase!(
+    test_walrus_in_definition_header_in_finally_body,
+    r#"
+from typing import Literal, assert_type
+
+def check() -> bool: ...
+def decorate(f: object) -> object: ...
+class Base:
+    def __init_subclass__(cls, flag: int = 0) -> None: ...
+
+value = None
+try:
+    pass
+finally:
+    def by_default(a: int = (value := 1)) -> None: ...
+assert_type(value, Literal[1])
+
+keyword = None
+try:
+    pass
+finally:
+    class ByKeyword(Base, flag=(keyword := 2)): ...
+assert_type(keyword, Literal[2])
+
+decorator = None
+try:
+    pass
+finally:
+    @(decorate if (decorator := check()) else decorate)
+    def by_decorator() -> None: ...
+assert_type(decorator, bool)
+"#,
+);
+
+// A function's annotations are evaluated in the scope enclosing it when they are evaluated
+// eagerly and the function has no type parameters, so a walrus operator in one assigns there.
+testcase!(
+    test_walrus_in_eager_annotation_assigns_in_enclosing_scope,
+    TestEnv::new_with_version(PythonVersion::new(3, 12, 0)),
+    r#"
+from typing import Literal, assert_type
+
+def f() -> None:
+    x = 0
+    def g(a: (x := int)) -> (y := str): ...
+    assert_type(x, type[int])
+    assert_type(y, type[str])
+
+def branch(flag: bool) -> None:
+    x = 0
+    def g(a: (flag and (x := int))) -> None: ...  # E: Boolean operation cannot be used in annotations
+    assert_type(x, Literal[0] | type[int])
+"#,
+);
+
+// Annotations are not evaluated eagerly from Python 3.14 on.
+testcase!(
+    test_walrus_in_postponed_annotation_does_not_assign_in_enclosing_scope,
+    TestEnv::new_with_version(PythonVersion::new(3, 14, 0)),
+    r#"
+from typing import Literal, assert_type
+
+def f() -> None:
+    x = 0
+    def g(a: (x := int)) -> None: ...
+    assert_type(x, Literal[0])
+"#,
 );
 
 testcase!(
@@ -1642,5 +1887,106 @@ if b():
 
 Real("example.com", port=443)
 assert_type(Real, type[Real])
+"#,
+);
+
+// An assignment evaluates its value first, then each target from left to right, a target's object
+// before its index, so a walrus in a target is not visible to the value.
+testcase!(
+    test_store_evaluates_value_before_target,
+    r#"
+from typing import Any, Literal, assert_type
+
+def get(x: object) -> Any: ...
+
+def subscript_index(d: dict[int, int]) -> None:
+    d[(x := 1)] = (x := 2)
+    assert_type(x, Literal[1])
+
+def subscript_object() -> None:
+    get((x := 1))[0] = (x := 2)
+    assert_type(x, Literal[1])
+
+def subscript_object_then_index(d: Any) -> None:
+    d[(x := 1)][(x := 2)] = 0
+    assert_type(x, Literal[2])
+
+def attribute() -> None:
+    get((x := 1)).a = (x := 2)
+    assert_type(x, Literal[1])
+
+def annotated(d: dict[int, int]) -> None:
+    d[(x := 1)]: int = (x := 2)  # E: Subscripts should not be annotated
+    assert_type(x, Literal[1])
+
+def starred(d: dict[int, list[int]]) -> None:
+    a, *d[(x := 1)] = [0, 0, (x := 2)]
+    assert_type(x, Literal[1])
+
+def nested(d: dict[int, int]) -> None:
+    (a, d[(x := 1)]), b = ([0, 0], (x := 2))
+    assert_type(x, Literal[1])
+
+def chained(d: dict[int, int]) -> None:
+    d[(x := 1)] = d[(x := 2)] = (x := 3)
+    assert_type(x, Literal[2])
+
+def chained_with_name(d: dict[int, int]) -> None:
+    y = d[(x := 1)] = (x := 2)
+    assert_type(x, Literal[1])
+"#,
+);
+
+// An augmented assignment evaluates its target and reads it before it evaluates the value.
+testcase!(
+    test_augmented_store_evaluates_target_before_value,
+    r#"
+from typing import Any, Literal, assert_type
+
+def get(x: object) -> Any: ...
+
+def subscript(d: dict[int, int]) -> None:
+    d[(x := 1)] += (x := 2)
+    assert_type(x, Literal[2])
+
+def attribute() -> None:
+    get((x := 1)).a += (x := 2)
+    assert_type(x, Literal[2])
+"#,
+);
+
+// A `for` loop fetches its item, and a `with` statement enters its context, before the target's
+// object and index are evaluated.
+testcase!(
+    test_loop_and_with_targets_evaluated_after_their_value,
+    r#"
+from typing import Any, Literal, assert_type
+
+def ctx(x: object) -> Any: ...
+
+def loop(d: dict[int, int]) -> None:
+    for d[(x := 1)] in [(x := 2)]:
+        assert_type(x, Literal[1])
+
+def with_target(d: dict[int, int]) -> None:
+    with ctx((x := 2)) as d[(x := 1)]:
+        assert_type(x, Literal[1])
+"#,
+);
+
+// A name that a walrus in an assignment's value defines can be read by the target, and a name that
+// a walrus in the target defines cannot be read by the value.
+testcase!(
+    test_walrus_visibility_between_value_and_target,
+    r#"
+def value_defines_name_target_reads(d: dict[int, int]) -> None:
+    d[x] = (x := 1)
+
+def target_defines_name_value_reads(d: dict[int, int]) -> None:
+    d[(x := 1)] = x  # E: `x` is uninitialized
+
+def loop_value_defines_name_target_reads(d: dict[int, int]) -> None:
+    for d[x] in [(x := 1)]:
+        pass
 "#,
 );

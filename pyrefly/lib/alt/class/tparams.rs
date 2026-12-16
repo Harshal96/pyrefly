@@ -21,9 +21,10 @@ use starlark_map::small_set::SmallSet;
 use crate::alt::answers::LookupAnswer;
 use crate::alt::answers_solver::AnswersSolver;
 use crate::alt::solve::TypeFormContext;
-use crate::binding::base_class::BaseClassGeneric;
+use crate::binding::base_class::BaseClass;
 use crate::binding::base_class::BaseClassGenericKind;
-use crate::binding::binding::KeyLegacyTypeParam;
+use crate::binding::binding::KeyClassBaseType;
+use crate::binding::binding::KeyLegacyTypeParams;
 use crate::binding::binding::KeyTParams;
 use crate::error::collector::ErrorCollector;
 
@@ -44,14 +45,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         &self,
         name: &Identifier,
         scoped_type_params: Option<&TypeParams>,
-        generic_bases: &[BaseClassGeneric],
-        legacy: &[Idx<KeyLegacyTypeParam>],
+        bases: Idx<KeyClassBaseType>,
+        legacy: Idx<KeyLegacyTypeParams>,
         errors: &ErrorCollector,
     ) -> TParams {
         let scoped_tparams = self.scoped_type_params(scoped_type_params);
-        let legacy_tparams = legacy
-            .iter()
-            .filter_map(|key| self.get_idx(*key).parameter().cloned())
+        let legacy_tparams = self
+            .legacy_type_params(Some(legacy))
             .collect::<SmallSet<_>>();
         let legacy_map = legacy_tparams
             .iter()
@@ -89,7 +89,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // validation step that validates all the bases. We are deferring these for now.
         let mut generic_tparams = SmallSet::new();
         let mut protocol_tparams = SmallSet::new();
-        for generic_base in generic_bases.iter() {
+        let generic_bases = self
+            .bindings()
+            .get(bases)
+            .bases
+            .iter()
+            .filter_map(|base| match base {
+                BaseClass::Generic(generic) => Some(generic),
+                _ => None,
+            });
+        for generic_base in generic_bases {
             for x in generic_base.args.iter() {
                 let ty = self.expr_untype(x, TypeFormContext::GenericBase, errors);
                 if let Some(p) = lookup_tparam(&ty) {

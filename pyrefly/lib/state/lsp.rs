@@ -82,6 +82,7 @@ use serde::Deserialize;
 use starlark_map::Hashed;
 use starlark_map::ordered_set::OrderedSet;
 use starlark_map::small_map::SmallMap;
+use thiserror::Error;
 use vec1::Vec1;
 use vec1::vec1;
 
@@ -121,6 +122,7 @@ use crate::state::ide::import_regular_import_edit;
 use crate::state::ide::insert_import_edit;
 use crate::state::lsp_attributes::AttributeContext;
 use crate::state::lsp_attributes::definition_from_ast;
+use crate::state::lsp_attributes::overload_chain_parameter;
 use crate::state::require::Require;
 use crate::state::state::CancellableTransaction;
 use crate::state::state::Transaction;
@@ -435,6 +437,37 @@ impl Default for FindPreference {
     }
 }
 
+/// How a search for a class member treats the members that it overrides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OverriddenMembers {
+    /// Leave out the overridden members.
+    Ignore,
+    /// Include references to the overridden members that may reach the member, e.g. `base.f()`
+    /// as a reference to `Child.f`, since the call may run the override. Only find-references
+    /// and the call hierarchy use this.
+    IncludeReferences,
+    /// Include the overridden members, every other member that overrides them, and every
+    /// reference to any of them. Rename uses this, because a member that is renamed without the
+    /// members that it overrides stops overriding them.
+    IncludeAll,
+}
+
+/// Why `prepare_rename` refuses a rename.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub(crate) enum RenameRefusal {
+    /// There is no name to rename, or rename may not edit its definition or its stub.
+    #[error("Third-party symbols cannot be renamed")]
+    NotRenamable,
+    /// The class member `name` overrides `class.name`, which rename may not edit. The class member
+    /// would stop overriding it if rename renamed the class member alone.
+    #[error("Cannot rename `{name}`: it overrides `{class}.{name}`, which is outside the project")]
+    OverridesUneditableMember { name: Name, class: Name },
+    /// Python looks up a dunder name, such as `__init__`, by name, so it stops working under any
+    /// other name.
+    #[error("Cannot rename `{name}`: Python looks up dunder names by name")]
+    DunderName { name: Name },
+}
+
 /// Which reference edges to collect for a definition.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ReferenceOptions {
@@ -450,10 +483,9 @@ pub(crate) struct ReferenceOptions {
     /// call hierarchy). Consumers that *rewrite* them — rename — must set this to false, or
     /// they would turn `Foo()` into `<new name>()`.
     pub(crate) include_constructor_call_sites: bool,
-    /// Include references to the class members that a member overrides, e.g. `base.f()` as a
-    /// reference to `Child.f`, since the call may dispatch to the override. Each overridden
-    /// member costs another search, so only find-references and the call hierarchy set this.
-    pub(crate) include_overridden_references: bool,
+    /// How the global search treats the class members that a member overrides. Each overridden
+    /// member costs another search.
+    pub(crate) overridden_members: OverriddenMembers,
     /// Include the implementations of a method in subclasses, e.g. `def f` in a subclass as a
     /// reference to `Base.f`. Only the global search collects them.
     pub(crate) include_child_implementations: bool,
@@ -470,7 +502,7 @@ impl ReferenceOptions {
             include_declaration,
             include_interface_declaration: true,
             include_constructor_call_sites: true,
-            include_overridden_references: false,
+            overridden_members: OverriddenMembers::Ignore,
             include_child_implementations: true,
             include_reassignments: true,
         }
@@ -492,13 +524,14 @@ impl ReferenceOptions {
     }
 
     /// Only edges whose source text is the definition's own name, for consumers that rewrite
-    /// the ranges they are given.
+    /// the ranges they are given. A rewrite of a class member also rewrites the members that it
+    /// overrides and their other overrides, or the members stop overriding each other.
     pub(crate) fn textual_only(include_declaration: bool) -> Self {
         Self {
             include_declaration,
             include_interface_declaration: true,
             include_constructor_call_sites: false,
-            include_overridden_references: false,
+            overridden_members: OverriddenMembers::IncludeAll,
             include_child_implementations: true,
             include_reassignments: true,
         }
@@ -1512,33 +1545,6 @@ impl<'a> Transaction<'a> {
         res
     }
 
-    fn refine_param_location_for_callee(
-        &self,
-        ast: &ModModule,
-        callee_range: TextRange,
-        param_name: &Identifier,
-    ) -> Option<TextRange> {
-        let covering_nodes = Ast::locate_node(ast, callee_range.start());
-        match (covering_nodes.first(), covering_nodes.get(1)) {
-            (Some(AnyNodeRef::Identifier(_)), Some(AnyNodeRef::StmtFunctionDef(function_def))) => {
-                // Only check regular and kwonly params since posonly params cannot be passed by name
-                // on the caller side.
-                for regular_param in function_def.parameters.args.iter() {
-                    if regular_param.name().id() == param_name.id() {
-                        return Some(regular_param.name().range());
-                    }
-                }
-                for kwonly_param in function_def.parameters.kwonlyargs.iter() {
-                    if kwonly_param.name().id() == param_name.id() {
-                        return Some(kwonly_param.name().range());
-                    }
-                }
-                None
-            }
-            _ => None,
-        }
-    }
-
     fn get_type_at_impl(&self, handle: &Handle, position: TextSize) -> Option<Type> {
         self.get_type_at_impl_with_options(handle, position, true)
     }
@@ -2272,26 +2278,17 @@ impl<'a> Transaction<'a> {
                 range,
                 doc_ranges,
             } => {
-                // If prefer_pyi is false and the current module is a .pyi file,
-                // try to find the corresponding .py file
-                let text_range_with_module_info =
-                    TextRangeWithModule::new(self.class_module(handle, &cls)?, range);
+                let definition = TextRangeWithModule::new(self.class_module(handle, &cls)?, range);
                 if !preference.prefer_pyi
-                    && cls.module_path().is_interface()
-                    && let Some((exec_module, exec_range, exec_doc_ranges)) = self
-                        .search_corresponding_py_module_for_attribute(
-                            handle,
-                            attr_name,
-                            &text_range_with_module_info,
-                            preference.include_interpreter_stdlib,
-                        )
+                    && let Some(executable) = self.find_corresponding_executable_definition(
+                        handle,
+                        &definition,
+                        preference.include_interpreter_stdlib,
+                    )
                 {
-                    return Some((
-                        TextRangeWithModule::new(exec_module, exec_range),
-                        exec_doc_ranges,
-                    ));
+                    return Some(executable);
                 }
-                Some((text_range_with_module_info, doc_ranges))
+                Some((definition, doc_ranges))
             }
             AttrDefinition::PartiallyResolvedImportedModuleAttribute { module_name } => {
                 let (handle, _, export) =
@@ -2315,30 +2312,6 @@ impl<'a> Transaction<'a> {
             }
             AttrDefinition::Synthetic => None,
         }
-    }
-
-    /// Find the .py definition for a corresponding .pyi definition by importing
-    /// and parsing the AST, looking for classes/functions.
-    fn search_corresponding_py_module_for_attribute(
-        &self,
-        request_handle: &Handle,
-        attr_name: &Name,
-        pyi_definition: &TextRangeWithModule,
-        include_interpreter_stdlib: bool,
-    ) -> Option<(Module, TextRange, DocRanges)> {
-        let context = AttributeContext::from_module(&pyi_definition.module, pyi_definition.range)?;
-        let executable_handle = self
-            .import_handle_prefer_executable(
-                request_handle,
-                pyi_definition.module.name(),
-                None,
-                include_interpreter_stdlib,
-            )
-            .finding()?;
-        if executable_handle.path().style() != ModuleStyle::Executable {
-            return None;
-        }
-        self.find_declaration_in_module(&executable_handle, &context, attr_name)
     }
 
     /// Find the definition in the interface used to type-check an executable module.
@@ -2391,6 +2364,94 @@ impl<'a> Transaction<'a> {
             TextRangeWithModule::new(interface_module, range),
             doc_ranges,
         ))
+    }
+
+    /// Find the definition in the executable module that the interface definition at `definition`
+    /// describes: the declaration with the same name in the same scope of the module that `handle`
+    /// imports for the module name when executables are preferred. The result includes the
+    /// declaration documentation.
+    fn find_corresponding_executable_definition(
+        &self,
+        handle: &Handle,
+        definition: &TextRangeWithModule,
+        include_interpreter_stdlib: bool,
+    ) -> Option<(TextRangeWithModule, DocRanges)> {
+        if definition.module.path().style() != ModuleStyle::Interface {
+            return None;
+        }
+        let executable_handle = self
+            .import_handle_prefer_executable(
+                handle,
+                definition.module.name(),
+                None,
+                include_interpreter_stdlib,
+            )
+            .finding()?;
+        if executable_handle.path().style() != ModuleStyle::Executable {
+            return None;
+        }
+        let context = AttributeContext::from_module(&definition.module, definition.range)?;
+        let name = Name::new(definition.module.code_at(definition.range));
+        let (module, range, doc_ranges) =
+            self.find_declaration_in_module(&executable_handle, &context, &name)?;
+        Some((TextRangeWithModule::new(module, range), doc_ranges))
+    }
+
+    /// The stub or source declaration that a reference search from `definition` also searches, so
+    /// that the search gives the same results from either of them. The partner of a declaration
+    /// is the declaration with the same name in the same scope of the other file. A stub
+    /// declaration is paired with its source partner only if rename may edit it, and the
+    /// interpreter's standard library is not searched for a source.
+    ///
+    /// The lookup in the other file finds the first declaration with the name there. So a
+    /// declaration is paired only if its partner's partner is in its declaration group: a
+    /// declaration in a branch that the checker does not analyze, or a same-named declaration that
+    /// the binder does not link to the first one, stays unpaired. This requires the bindings of
+    /// the module of `definition`.
+    fn find_paired_definition(
+        &self,
+        sys_info: SysInfo,
+        definition: &TextRangeWithModule,
+    ) -> Option<TextRangeWithModule> {
+        let handle = Handle::new(
+            definition.module.name(),
+            definition.module.path().dupe(),
+            sys_info,
+        );
+        let (partner, back) = match definition.module.path().style() {
+            ModuleStyle::Executable => {
+                let (interface, _) =
+                    self.find_corresponding_interface_definition(sys_info, definition)?;
+                // Resolving the module name with executables preferred can find the stub, for
+                // example for a `-stubs` package, so the lookup back searches the module of
+                // `definition` directly.
+                let context = AttributeContext::from_module(&interface.module, interface.range)?;
+                let name = Name::new(interface.module.code_at(interface.range));
+                let (module, range, _) =
+                    self.find_declaration_in_module(&handle, &context, &name)?;
+                (interface, TextRangeWithModule::new(module, range))
+            }
+            ModuleStyle::Interface => {
+                let include_interpreter_stdlib = false;
+                let (executable, _) = self.find_corresponding_executable_definition(
+                    &handle,
+                    definition,
+                    include_interpreter_stdlib,
+                )?;
+                if !self.is_editable(&executable.module, &handle) {
+                    return None;
+                }
+                let (back, _) =
+                    self.find_corresponding_interface_definition(sys_info, &executable)?;
+                (executable, back)
+            }
+        };
+        let same_symbol = back.module.path().as_path() == definition.module.path().as_path()
+            && (back.range == definition.range
+                || self
+                    .declaration_group(&handle, definition.range)
+                    .is_some_and(|(_, group)| group.contains(&back.range)));
+        same_symbol.then_some(partner)
     }
 
     /// Find the declaration of `name` in the scope that `context` describes, within the module
@@ -3358,10 +3419,10 @@ impl<'a> Transaction<'a> {
             targets
                 .into_iter()
                 .filter_map(|target| {
-                    let definition_range = self.refine_param_location_for_callee(
-                        get_ast(&target.module).as_ref(),
+                    let definition_range = overload_chain_parameter(
+                        &get_ast(&target.module),
                         target.definition_range,
-                        identifier,
+                        identifier.id(),
                     )?;
                     Some(FindDefinitionItem {
                         metadata: DefinitionMetadata::Variable(Some(SymbolKind::Parameter)),
@@ -4021,17 +4082,37 @@ impl<'a> Transaction<'a> {
         handle: &Handle,
         range: TextRange,
     ) -> Vec<TextRangeWithModule> {
-        self.overridden_declarations(handle, range, true).0
+        self.overridden_declarations(handle, range, true, false)
+            .0
+            .into_map(|(_, declaration)| declaration)
     }
 
-    /// The declarations that the class member at `range` overrides, and the ancestors of the
-    /// member's class. `object` and its declarations are included only if `include_object` is set.
+    /// See `RdepTransaction::topmost_overridden_declarations`.
+    fn topmost_overridden_declarations(
+        &self,
+        handle: &Handle,
+        range: TextRange,
+    ) -> Vec<TextRangeWithModule> {
+        let (declarations, _) = self.overridden_declarations(handle, range, false, true);
+        declarations
+            .into_iter()
+            .map(|(_, declaration)| declaration)
+            .filter(|declaration| self.is_editable(&declaration.module, handle))
+            .collect()
+    }
+
+    /// The declarations that the class member at `range` overrides, each with its class, and the
+    /// ancestors of the member's class. `object` and its declarations are included only if
+    /// `include_object` is set.
+    /// If `topmost_only` is set, a declaration that itself overrides another declaration of the
+    /// name in its class's ancestors other than `object` is left out.
     fn overridden_declarations(
         &self,
         handle: &Handle,
         range: TextRange,
         include_object: bool,
-    ) -> (Vec<TextRangeWithModule>, HashSet<Class>) {
+        topmost_only: bool,
+    ) -> (Vec<(Class, TextRangeWithModule)>, HashSet<Class>) {
         let Some(answers) = self.get_answers(handle) else {
             return Default::default();
         };
@@ -4053,14 +4134,27 @@ impl<'a> Transaction<'a> {
                     .iter()
                     .chain(include_object.then(|| solver.stdlib.object()))
             };
+            let declaration_range = |class: &Class| {
+                solver
+                    .get_class_fields(class)
+                    .and_then(|fields| fields.field_decl_range(name))
+            };
             let mut seen = HashSet::new();
             let declarations = ancestors()
+                .filter(|ancestor| {
+                    !topmost_only
+                        || !solver
+                            .get_mro_for_class(ancestor.class_object())
+                            .ancestors_no_object()
+                            .iter()
+                            .any(|base| declaration_range(base.class_object()).is_some())
+                })
                 .filter_map(|ancestor| {
                     let class = ancestor.class_object();
-                    let range = solver.get_class_fields(class)?.field_decl_range(name)?;
+                    let range = declaration_range(class)?;
                     let module = self.class_module(handle, class)?;
                     seen.insert((class.module_path().dupe(), range))
-                        .then(|| TextRangeWithModule::new(module, range))
+                        .then(|| (*class, TextRangeWithModule::new(module, range)))
                 })
                 .collect();
             let ancestor_classes = ancestors()
@@ -4977,6 +5071,13 @@ impl<'a> Transaction<'a> {
         false
     }
 
+    /// Whether rename may edit `module`: it is not bundled, and it is not a third-party module or it
+    /// is the source of an editable install.
+    fn is_editable(&self, module: &Module, handle: &Handle) -> bool {
+        !module.path().is_bundled()
+            && (!self.is_third_party_module(module, handle) || self.is_source_file(module, handle))
+    }
+
     fn is_source_file(&self, module: &Module, handle: &Handle) -> bool {
         let config = self.get_config(handle);
         let module_path = module.path();
@@ -5085,7 +5186,11 @@ impl<'a> Transaction<'a> {
         paths
     }
 
-    pub(crate) fn prepare_rename(&self, handle: &Handle, position: TextSize) -> Option<TextRange> {
+    pub(crate) fn prepare_rename(
+        &self,
+        handle: &Handle,
+        position: TextSize,
+    ) -> Result<TextRange, RenameRefusal> {
         let identifier_context = self.identifier_at(handle, position);
         let symbol_literal_range = if identifier_context.is_none()
             && let Some(answers) = self.get_answers(handle)
@@ -5097,12 +5202,14 @@ impl<'a> Transaction<'a> {
                 .find(|entry| entry.range.contains_inclusive(position));
             // A string can be renamed only when it identifies an editable, resolved binding.
             if let Some(entry) = entry {
-                let key = bindings.dunder_all_binding(&entry.id)?;
+                let key = bindings
+                    .dunder_all_binding(&entry.id)
+                    .ok_or(RenameRefusal::NotRenamable)?;
                 if matches!(
                     bindings.get(bindings.key_to_idx(key)),
                     Binding::Any(AnyStyle::Error)
                 ) {
-                    return None;
+                    return Err(RenameRefusal::NotRenamable);
                 }
             }
             entry
@@ -5136,19 +5243,21 @@ impl<'a> Transaction<'a> {
             // string is renamed only with answers, so `symbol_literal_range` is `None` here.
             Err(EmptyResponseReason::AnswersNotFound) => Vec::new(),
             // Rename makes no edits for a name with no definition.
-            Err(_) => return None,
+            Err(_) => return Err(RenameRefusal::NotRenamable),
         };
 
         // Renaming a string rewrites its text, so each definition must spell that same text. A
         // field of a functional TypedDict is declared by a string literal, quotes included.
         if let Some(literal_range) = symbol_literal_range {
-            let module = self.get_module_info(handle)?;
+            let module = self
+                .get_module_info(handle)
+                .ok_or(RenameRefusal::NotRenamable)?;
             let literal = module.code_at(literal_range);
             if definitions.iter().any(|definition| {
                 definition.module.path().is_bundled()
                     || definition.module.code_at(definition.definition_range) != literal
             }) {
-                return None;
+                return Err(RenameRefusal::NotRenamable);
             }
         }
 
@@ -5158,11 +5267,28 @@ impl<'a> Transaction<'a> {
             ..
         } in definitions
         {
-            // Block rename only if it's third-party AND not an editable install/source file.
+            let name = Name::new(module.code_at(definition_range));
+            if name.len() > 4 && name.starts_with("__") && name.ends_with("__") {
+                return Err(RenameRefusal::DunderName { name });
+            }
+            if !self.is_editable(&module, handle) {
+                return Err(RenameRefusal::NotRenamable);
+            }
 
-            if self.is_third_party_module(&module, handle) && !self.is_source_file(&module, handle)
+            // A class member is renamed together with the members that it overrides, or it would
+            // stop overriding them, so they must be editable too. Every member of `object` is a
+            // dunder name, which is refused above, so `object` is left out.
+            let definition_handle = handle.for_module(module.name(), module.path().dupe());
+            let (overridden, _) =
+                self.overridden_declarations(&definition_handle, definition_range, false, false);
+            if let Some((class, _)) = overridden
+                .iter()
+                .find(|(_, declaration)| !self.is_editable(&declaration.module, handle))
             {
-                return None;
+                return Err(RenameRefusal::OverridesUneditableMember {
+                    name,
+                    class: class.name(&self.type_env(&definition_handle)).clone(),
+                });
             }
 
             // Also block rename if the stub that consumers are checked against cannot be edited,
@@ -5170,11 +5296,9 @@ impl<'a> Transaction<'a> {
             if let Some((interface, _)) = self.find_corresponding_interface_definition(
                 *handle.sys_info(),
                 &TextRangeWithModule::new(module, definition_range),
-            ) && (interface.module.path().is_bundled()
-                || (self.is_third_party_module(&interface.module, handle)
-                    && !self.is_source_file(&interface.module, handle)))
+            ) && !self.is_editable(&interface.module, handle)
             {
-                return None;
+                return Err(RenameRefusal::NotRenamable);
             }
         }
 
@@ -5185,6 +5309,7 @@ impl<'a> Transaction<'a> {
                     .map(|(name, _)| name.range)
             })
             .or(symbol_literal_range)
+            .ok_or(RenameRefusal::NotRenamable)
     }
 
     pub(crate) fn find_local_references(
@@ -6386,7 +6511,7 @@ trait RdepTransaction {
     fn transitive_rdeps(&self, handle: Handle) -> HashSet<Handle>;
     fn run_for_handles(&mut self, handles: &[Handle], require: Require) -> Result<(), Cancelled>;
     fn canonical_reference_range(&self, handle: &Handle, range: TextRange) -> Option<TextRange>;
-    fn find_corresponding_interface_definition(
+    fn find_paired_definition(
         &self,
         sys_info: SysInfo,
         definition: &TextRangeWithModule,
@@ -6400,6 +6525,15 @@ trait RdepTransaction {
         handle: &Handle,
         range: TextRange,
     ) -> (Vec<TextRangeWithModule>, HashSet<Class>);
+    /// The declarations that the class member at `range` overrides and that override no other
+    /// declaration, leaving out `object` as `overridden_declarations_to_search` does. A
+    /// declaration that rename may not edit is left out too, so that a search does not reach its
+    /// file; `prepare_rename` refuses such a rename.
+    fn topmost_overridden_declarations(
+        &self,
+        handle: &Handle,
+        range: TextRange,
+    ) -> Vec<TextRangeWithModule>;
     fn local_references_from_definition(
         &self,
         handle: &Handle,
@@ -6446,13 +6580,12 @@ impl<'a> RdepTransaction for Transaction<'a> {
         Transaction::canonical_reference_range(self, handle, range)
     }
 
-    fn find_corresponding_interface_definition(
+    fn find_paired_definition(
         &self,
         sys_info: SysInfo,
         definition: &TextRangeWithModule,
     ) -> Option<TextRangeWithModule> {
-        self.find_corresponding_interface_definition(sys_info, definition)
-            .map(|(definition, _)| definition)
+        self.find_paired_definition(sys_info, definition)
     }
 
     fn overridden_declarations_to_search(
@@ -6460,7 +6593,19 @@ impl<'a> RdepTransaction for Transaction<'a> {
         handle: &Handle,
         range: TextRange,
     ) -> (Vec<TextRangeWithModule>, HashSet<Class>) {
-        self.overridden_declarations(handle, range, false)
+        let (declarations, ancestors) = self.overridden_declarations(handle, range, false, false);
+        (
+            declarations.into_map(|(_, declaration)| declaration),
+            ancestors,
+        )
+    }
+
+    fn topmost_overridden_declarations(
+        &self,
+        handle: &Handle,
+        range: TextRange,
+    ) -> Vec<TextRangeWithModule> {
+        self.topmost_overridden_declarations(handle, range)
     }
 
     fn local_references_from_definition(
@@ -6518,14 +6663,12 @@ impl<'a> RdepTransaction for CancellableTransaction<'a> {
         self.as_ref().canonical_reference_range(handle, range)
     }
 
-    fn find_corresponding_interface_definition(
+    fn find_paired_definition(
         &self,
         sys_info: SysInfo,
         definition: &TextRangeWithModule,
     ) -> Option<TextRangeWithModule> {
-        self.as_ref()
-            .find_corresponding_interface_definition(sys_info, definition)
-            .map(|(definition, _)| definition)
+        self.as_ref().find_paired_definition(sys_info, definition)
     }
 
     fn overridden_declarations_to_search(
@@ -6533,7 +6676,16 @@ impl<'a> RdepTransaction for CancellableTransaction<'a> {
         handle: &Handle,
         range: TextRange,
     ) -> (Vec<TextRangeWithModule>, HashSet<Class>) {
-        self.as_ref().overridden_declarations(handle, range, false)
+        self.as_ref()
+            .overridden_declarations_to_search(handle, range)
+    }
+
+    fn topmost_overridden_declarations(
+        &self,
+        handle: &Handle,
+        range: TextRange,
+    ) -> Vec<TextRangeWithModule> {
+        self.as_ref().topmost_overridden_declarations(handle, range)
     }
 
     fn local_references_from_definition(
@@ -6752,15 +6904,30 @@ fn find_global_references_by_handle_impl<T: RdepTransaction>(
     definition: TextRangeWithModule,
     options: ReferenceOptions,
 ) -> Result<SmallMap<Handle, Vec<TextRange>>, Cancelled> {
+    // The search starts from the source declaration and also searches its stub declaration, so
+    // the results do not depend on which of the two the search starts from.
+    transaction.run_for_handles(
+        &[Handle::new(
+            definition.module.name(),
+            definition.module.path().dupe(),
+            sys_info,
+        )],
+        Require::Everything,
+    )?;
+    let (definition, requested_interface) =
+        match transaction.find_paired_definition(sys_info, &definition) {
+            Some(executable) if definition.module.path().style() == ModuleStyle::Interface => {
+                (executable, Some(definition))
+            }
+            interface => (definition, interface),
+        };
     let requested_definition = definition.clone();
     let definition = if options.include_reassignments {
         canonical_reference_definition_impl(transaction, sys_info, definition)?
     } else {
         definition
     };
-    let interface_definition = if let Some(requested_interface) =
-        transaction.find_corresponding_interface_definition(sys_info, &definition)
-    {
+    let interface_definition = if let Some(requested_interface) = requested_interface {
         let interface = if options.include_reassignments {
             canonical_reference_definition_impl(transaction, sys_info, requested_interface.clone())?
         } else {
@@ -6779,22 +6946,95 @@ fn find_global_references_by_handle_impl<T: RdepTransaction>(
     } else {
         None
     };
-    // Calls through the declarations that a class member overrides may dispatch to the
-    // override, so they are references to it.
-    let (overridden_definitions, ancestors) = if options.include_overridden_references
-        && matches!(
-            definition_kind,
-            DefinitionMetadata::Attribute | DefinitionMetadata::VariableOrAttribute(_)
-        ) {
+    // Only a class member can override another member.
+    let overridden_members = if matches!(
+        definition_kind,
+        DefinitionMetadata::Attribute | DefinitionMetadata::VariableOrAttribute(_)
+    ) {
+        options.overridden_members
+    } else {
+        OverriddenMembers::Ignore
+    };
+    // The source declaration and its stub declaration can override different declarations: a
+    // consumer that reads the stub reaches the stub declarations of the ancestors. Each module is
+    // loaded first, because an unopened module keeps no answers.
+    let mut paired_handles = Vec::new();
+    for declaration in iter::once(&definition).chain(
+        interface_definition
+            .as_ref()
+            .map(|(interface, ..)| interface),
+    ) {
         let handle = Handle::new(
-            definition.module.name(),
-            definition.module.path().dupe(),
+            declaration.module.name(),
+            declaration.module.path().dupe(),
             sys_info,
         );
-        transaction.overridden_declarations_to_search(&handle, definition.range)
-    } else {
-        Default::default()
+        if !matches!(overridden_members, OverriddenMembers::Ignore) {
+            transaction.run_for_handles(slice::from_ref(&handle), Require::Everything)?;
+        }
+        paired_handles.push((handle, declaration.range));
+    }
+    let same_declaration = |a: &TextRangeWithModule, b: &TextRangeWithModule| {
+        a.range == b.range && a.module.path() == b.module.path()
     };
+    let mut references_by_handle: SmallMap<Handle, Vec<TextRange>> = SmallMap::new();
+    let mut overridden_definitions = Vec::new();
+    let mut ancestors = HashSet::new();
+    match overridden_members {
+        OverriddenMembers::Ignore => {}
+        // Calls through the declarations that a class member overrides may dispatch to the
+        // override, so they are references to it.
+        OverriddenMembers::IncludeReferences => {
+            for (handle, range) in &paired_handles {
+                let (declarations, classes) =
+                    transaction.overridden_declarations_to_search(handle, *range);
+                for declaration in declarations {
+                    if !overridden_definitions
+                        .iter()
+                        .any(|seen| same_declaration(seen, &declaration))
+                    {
+                        overridden_definitions.push(declaration);
+                    }
+                }
+                ancestors.extend(classes);
+            }
+        }
+        // A search from a topmost overridden declaration finds every member that overrides it as
+        // a child implementation, and every access whose receiver has it in its MRO. A range can
+        // also come from the search below; `find_global_references_from_definition_impl` removes
+        // the duplicate.
+        OverriddenMembers::IncludeAll => {
+            let mut topmost = Vec::new();
+            for (handle, range) in &paired_handles {
+                for declaration in transaction.topmost_overridden_declarations(handle, *range) {
+                    if !topmost
+                        .iter()
+                        .any(|seen| same_declaration(seen, &declaration))
+                    {
+                        topmost.push(declaration);
+                    }
+                }
+            }
+            for overridden in topmost {
+                let overridden_references = find_global_references_by_handle_impl(
+                    transaction,
+                    sys_info,
+                    definition_kind.clone(),
+                    overridden,
+                    ReferenceOptions {
+                        overridden_members: OverriddenMembers::Ignore,
+                        ..options
+                    },
+                )?;
+                for (overridden_handle, references) in overridden_references {
+                    references_by_handle
+                        .entry(overridden_handle)
+                        .or_default()
+                        .extend(references);
+                }
+            }
+        }
+    }
     let definitions = interface_definition
         .into_iter()
         .chain(overridden_definitions.into_iter().map(|definition| {
@@ -6862,7 +7102,6 @@ fn find_global_references_by_handle_impl<T: RdepTransaction>(
         )?);
     }
 
-    let mut references_by_handle: SmallMap<Handle, Vec<TextRange>> = SmallMap::new();
     for (handle, references) in results {
         references_by_handle
             .entry(handle)

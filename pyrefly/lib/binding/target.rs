@@ -10,17 +10,22 @@ use pyrefly_python::ast::Ast;
 use pyrefly_python::short_identifier::ShortIdentifier;
 use pyrefly_types::class::AttrsFieldSpecifierKind;
 use pyrefly_types::quantified::QuantifiedAnchor;
+use pyrefly_util::visit::Visit;
 use ruff_python_ast::BoolOp;
 use ruff_python_ast::Expr;
 use ruff_python_ast::ExprAttribute;
 use ruff_python_ast::ExprBinOp;
+use ruff_python_ast::ExprContext;
 use ruff_python_ast::ExprName;
 use ruff_python_ast::ExprSubscript;
 use ruff_python_ast::Identifier;
 use ruff_python_ast::Operator;
+use ruff_python_ast::name::Name;
 use ruff_text_size::Ranged;
 use ruff_text_size::TextRange;
 use starlark_map::Hashed;
+use starlark_map::small_map::SmallMap;
+use starlark_map::small_set::SmallSet;
 
 use crate::binding::binding::AnnotationStyle;
 use crate::binding::binding::AssignToAttribute;
@@ -34,6 +39,7 @@ use crate::binding::binding::Key;
 use crate::binding::binding::KeyAnnotation;
 use crate::binding::binding::KeyExpect;
 use crate::binding::binding::KeyTypeAlias;
+use crate::binding::binding::LegacyTypeParamsSignature;
 use crate::binding::binding::MultiTargetReceiver;
 use crate::binding::binding::NameAssign;
 use crate::binding::binding::SizeExpectation;
@@ -42,18 +48,67 @@ use crate::binding::binding::TypeAliasParams;
 use crate::binding::binding::UnpackedPosition;
 use crate::binding::binding::UnpackedValue;
 use crate::binding::bindings::BindingsBuilder;
-use crate::binding::bindings::LegacyTParamCollector;
 use crate::binding::expr::Evaluation;
 use crate::binding::expr::StaticUsage;
 use crate::binding::expr::TypeExpressionContext;
 use crate::binding::expr::Usage;
 use crate::binding::narrow::AtomicNarrowOp;
 use crate::binding::narrow::identifier_and_chain_prefix_for_expr;
+use crate::binding::raises::Op;
+use crate::binding::raises::Raise;
 use crate::binding::scope::FlowStyle;
 use crate::binding::scope::NameReadInfo;
 use crate::export::special::SpecialExport;
 
+/// Where the value stored to a target comes from, which decides whether Python evaluates it
+/// before or after the target's own subexpressions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Store {
+    /// The value of an assignment, or the item that a `with` statement stores.
+    Plain,
+    /// An augmented assignment's operator, applied to the target's value.
+    Augmented,
+    /// An iterator, which a `for` loop fetches the value from.
+    Fetched,
+}
+
 impl<'a> BindingsBuilder<'a> {
+    /// Bind the value stored to a target, if `ensure_assigned`, and the target's own
+    /// subexpressions (`ensure_target`: an attribute's object, or an item's object and then its
+    /// index), in the order Python evaluates them, with the raise point of what produces the
+    /// value: the fetch of a `for` loop's item once its iterator is evaluated, or an augmented
+    /// assignment's operator. A store evaluates its value before its target, so a walrus in the
+    /// target is not visible to the value. An augmented assignment instead evaluates its target
+    /// and reads it before it evaluates the value.
+    fn ensure_store(
+        &mut self,
+        assigned: Option<&mut Expr>,
+        usage: &mut Usage,
+        ensure_assigned: bool,
+        store: Store,
+        ensure_target: impl FnOnce(&mut Self, &mut Usage),
+    ) {
+        let assigned = assigned.filter(|_| ensure_assigned);
+        match store {
+            Store::Plain | Store::Fetched => {
+                if let Some(assigned) = assigned {
+                    self.ensure_expr(assigned, usage);
+                }
+                if store == Store::Fetched {
+                    self.scopes.raise_point(Op::Fetch);
+                }
+                ensure_target(self, usage);
+            }
+            Store::Augmented => {
+                ensure_target(self, usage);
+                if let Some(assigned) = assigned {
+                    self.ensure_expr(assigned, usage);
+                }
+                self.scopes.raise_point(Op::AugmentedOperator);
+            }
+        }
+    }
+
     /// Bind one level of an unpacked LHS target, for example in `x, (y, [*z]), q = foo`
     /// - one level handles `x`, `(y, [*z])`, and `q`
     /// - another level (called recursively via `bind_target`) handles `y` and `[*z]`
@@ -78,6 +133,7 @@ impl<'a> BindingsBuilder<'a> {
         make_binding: &dyn Fn(Option<&Expr>, Option<Idx<KeyAnnotation>>) -> Binding,
         range: TextRange,
         ensure_assigned: bool,
+        store: Store,
     ) {
         // Compute a binding for the RHS at this level of unpacking.
         // - If there is only one unpacking, this will be the actual RHS
@@ -91,9 +147,15 @@ impl<'a> BindingsBuilder<'a> {
         //   entire RHS and another one, pointing at the first one, for `(y, z)`.
         // - We will also get three `Key::Definition` bindings, one each for `x`, `y`, and `z`.
         let mut unpacked = self.declare_current_idx(Key::Unpack(range));
-        if ensure_assigned && let Some(assigned) = &mut assigned {
-            self.ensure_expr(assigned, unpacked.usage())
-        }
+        self.ensure_store(
+            assigned.as_deref_mut(),
+            unpacked.usage(),
+            ensure_assigned,
+            store,
+            |_, _| {},
+        );
+        // Unpacking raises before any target is stored.
+        self.scopes.raise_point(Op::Unpacking);
         let unpack_idx =
             self.insert_binding_current(unpacked, make_binding(assigned.as_deref(), None));
 
@@ -165,14 +227,12 @@ impl<'a> BindingsBuilder<'a> {
         let name = Hashed::new(&identifier.id);
         let usage = Usage::Inspection;
         let name_is_defined = match self.look_up_name_for_read(name, &usage) {
-            NameReadInfo::Flow { .. }
-            | NameReadInfo::Anywhere { .. }
-            | NameReadInfo::OuterClassTypeParameter { .. } => true,
+            NameReadInfo::Flow { .. } | NameReadInfo::Anywhere { .. } => true,
             // This helper only runs after attribute/subscript assignment targets. If the base is an
             // implicit builtin, binding the assigned expression has already materialized it. A still
             // unmaterialized builtin here is indistinguishable from any other name that is absent
             // from local flow, so leave it un-narrowed.
-            NameReadInfo::ImplicitBuiltin { .. } | NameReadInfo::NotFound => false,
+            NameReadInfo::ImplicitImport { .. } | NameReadInfo::NotFound => false,
         };
         if name_is_defined {
             self.scopes.write_facet_in_current_flow(name, idx);
@@ -194,6 +254,7 @@ impl<'a> BindingsBuilder<'a> {
             Option<Idx<KeyAnnotation>>,
         ) -> ExprOrBinding,
         ensure_assigned: bool,
+        store: Store,
     ) -> ExprOrBinding {
         let narrowing_identifier =
             identifier_and_chain_prefix_for_expr(&Expr::Attribute(attr.clone()))
@@ -209,16 +270,26 @@ impl<'a> BindingsBuilder<'a> {
         let metadata_write = self.track_classmethod_uses
             && attr.attr.id.as_str() == "__doc__"
             && matches!(attr.value.as_ref(), Expr::Name(_));
-        if metadata_write {
-            self.track_classmethod_uses = false;
-        }
-        self.ensure_expr(&mut attr.value, user.usage());
-        if metadata_write {
-            self.track_classmethod_uses = true;
-        }
-        if ensure_assigned && let Some(assigned) = &mut assigned {
-            self.ensure_expr(assigned, user.usage());
-        }
+        self.ensure_store(
+            assigned.as_deref_mut(),
+            user.usage(),
+            ensure_assigned,
+            store,
+            |this, usage| {
+                if metadata_write {
+                    this.track_classmethod_uses = false;
+                }
+                this.ensure_expr(&mut attr.value, usage);
+                if metadata_write {
+                    this.track_classmethod_uses = true;
+                }
+                // An augmented assignment reads the attribute before it evaluates the value.
+                if store == Store::Augmented {
+                    this.scopes.raise_point(Op::Expression(Raise::Assumed));
+                }
+            },
+        );
+        self.scopes.raise_point(Op::AttributeStore);
         let value = make_assigned_value(&attr, assigned.as_deref(), None);
         let idx = self.insert_binding_current(
             user,
@@ -245,12 +316,14 @@ impl<'a> BindingsBuilder<'a> {
             &Expr,
             Option<Idx<KeyAnnotation>>,
         ) -> ExprOrBinding,
+        store: Store,
     ) -> ExprOrBinding {
         self.bind_attr_assign_impl(
             attr,
             Some(assigned),
             |attr, value, ann| make_assigned_value(attr, value.unwrap(), ann),
             true,
+            store,
         )
     }
 
@@ -266,6 +339,7 @@ impl<'a> BindingsBuilder<'a> {
             Option<Idx<KeyAnnotation>>,
         ) -> ExprOrBinding,
         ensure_assigned: bool,
+        store: Store,
     ) {
         let narrowing_identifier =
             identifier_and_chain_prefix_for_expr(&Expr::Subscript(subscript.clone()))
@@ -275,11 +349,21 @@ impl<'a> BindingsBuilder<'a> {
         } else {
             self.declare_current_idx(Key::Anon(subscript.range))
         };
-        self.ensure_expr(&mut subscript.slice, user.usage());
-        self.ensure_expr(&mut subscript.value, user.usage());
-        if ensure_assigned && let Some(assigned) = &mut assigned {
-            self.ensure_expr(assigned, user.usage());
-        }
+        self.ensure_store(
+            assigned.as_deref_mut(),
+            user.usage(),
+            ensure_assigned,
+            store,
+            |this, usage| {
+                this.ensure_expr(&mut subscript.value, usage);
+                this.ensure_expr(&mut subscript.slice, usage);
+                // An augmented assignment reads the item before it evaluates the value.
+                if store == Store::Augmented {
+                    this.scopes.raise_point(Op::AugmentedRead);
+                }
+            },
+        );
+        self.scopes.raise_point(Op::ItemStore);
         let value = make_assigned_value(&subscript, assigned.as_deref(), None);
         let idx = self.insert_binding_current(
             user,
@@ -299,12 +383,14 @@ impl<'a> BindingsBuilder<'a> {
             &Expr,
             Option<Idx<KeyAnnotation>>,
         ) -> ExprOrBinding,
+        store: Store,
     ) {
         self.bind_subscript_assign_impl(
             subscript,
             Some(assigned),
             |subscr, value, ann| make_assigned_value(subscr, value.unwrap(), ann),
             true,
+            store,
         )
     }
 
@@ -330,7 +416,13 @@ impl<'a> BindingsBuilder<'a> {
         mut assigned: Option<&mut Expr>,
         make_assigned_value: &dyn Fn(Option<&Expr>, Option<Idx<KeyAnnotation>>) -> ExprOrBinding,
         ensure_assigned: bool,
+        fetched: bool,
     ) {
+        let store = if fetched {
+            Store::Fetched
+        } else {
+            Store::Plain
+        };
         let binding_of = |v, ann| match v {
             ExprOrBinding::Expr(e) => Binding::Expr(ann, Box::new(e)),
             ExprOrBinding::Binding(b) => b,
@@ -342,6 +434,7 @@ impl<'a> BindingsBuilder<'a> {
                     assigned,
                     |expr, ann| binding_of(make_assigned_value(expr, ann), ann),
                     ensure_assigned,
+                    store,
                 );
             }
             Expr::Attribute(x) => {
@@ -350,6 +443,7 @@ impl<'a> BindingsBuilder<'a> {
                     assigned,
                     |_attr, value, ann| make_assigned_value(value, ann),
                     ensure_assigned,
+                    store,
                 );
                 // If this is a self-assignment, record it because we may use it to infer
                 // the existence of an instance-only attribute.
@@ -363,6 +457,7 @@ impl<'a> BindingsBuilder<'a> {
                     assigned,
                     |_subscr, value, ann| make_assigned_value(value, ann),
                     ensure_assigned,
+                    store,
                 );
             }
             Expr::Tuple(tup) => {
@@ -372,6 +467,7 @@ impl<'a> BindingsBuilder<'a> {
                     &|expr, ann| binding_of(make_assigned_value(expr, ann), ann),
                     tup.range,
                     ensure_assigned,
+                    store,
                 );
             }
             Expr::List(lst) => {
@@ -381,10 +477,17 @@ impl<'a> BindingsBuilder<'a> {
                     &|expr, ann| binding_of(make_assigned_value(expr, ann), ann),
                     lst.range,
                     ensure_assigned,
+                    store,
                 );
             }
             Expr::Starred(x) => {
-                self.bind_target_impl(&mut x.value, assigned, make_assigned_value, ensure_assigned);
+                self.bind_target_impl(
+                    &mut x.value,
+                    assigned,
+                    make_assigned_value,
+                    ensure_assigned,
+                    fetched,
+                );
             }
             illegal_target => {
                 // Most structurally invalid targets become errors in the parser, which we propagate so there
@@ -393,14 +496,18 @@ impl<'a> BindingsBuilder<'a> {
                 //
                 // We ignore such names for first-usage-tracking purposes, since
                 // we are not going to analyze the code at all.
-                self.ensure_expr(illegal_target, &mut Usage::Unchecked);
+                //
                 // Make sure the RHS is properly bound, so that we can report errors there.
-                // `ensure_expr` may itself create a `Key::Anon` for this range (for example,
+                // Ensuring the target may itself create a `Key::Anon` for its range (for example,
                 // functional NamedTuple syntax recovered as an invalid `for` target).
                 let mut user = self.declare_current_idx(Key::InvalidTarget(illegal_target.range()));
-                if ensure_assigned && let Some(assigned) = &mut assigned {
-                    self.ensure_expr(assigned, user.usage());
-                }
+                self.ensure_store(
+                    assigned.as_deref_mut(),
+                    user.usage(),
+                    ensure_assigned,
+                    store,
+                    |this, _| this.ensure_expr(illegal_target, &mut Usage::Unchecked),
+                );
                 let binding = binding_of(make_assigned_value(assigned.as_deref(), None), None);
                 self.insert_binding_current(user, binding);
             }
@@ -418,6 +525,25 @@ impl<'a> BindingsBuilder<'a> {
             Some(assigned),
             &|expr, ann| ExprOrBinding::Binding(make_binding(expr.unwrap(), ann)),
             true,
+            false,
+        );
+    }
+
+    /// Bind the target of a `for` loop to the items of `iterable`. Fetching an item, if
+    /// `fetch_may_raise`, raises after the iterable is evaluated and before the target is stored.
+    pub(crate) fn bind_loop_target(
+        &mut self,
+        target: &mut Expr,
+        iterable: &mut Expr,
+        make_binding: &dyn Fn(&Expr, Option<Idx<KeyAnnotation>>) -> Binding,
+        fetch_may_raise: bool,
+    ) {
+        self.bind_target_impl(
+            target,
+            Some(iterable),
+            &|expr, ann| ExprOrBinding::Binding(make_binding(expr.unwrap(), ann)),
+            true,
+            fetch_may_raise,
         );
     }
 
@@ -430,6 +556,7 @@ impl<'a> BindingsBuilder<'a> {
             target,
             None,
             &|_, ann| ExprOrBinding::Binding(make_binding(ann)),
+            false,
             false,
         );
     }
@@ -480,6 +607,7 @@ impl<'a> BindingsBuilder<'a> {
                     Some(value),
                     &|expr, _| ExprOrBinding::Expr(expr.unwrap().clone()),
                     true,
+                    false,
                 );
             }
             _ => {
@@ -531,6 +659,7 @@ impl<'a> BindingsBuilder<'a> {
                                 ))
                             },
                             false,
+                            false,
                         );
                     }
                 }
@@ -553,6 +682,7 @@ impl<'a> BindingsBuilder<'a> {
         mut assigned: Option<&mut Expr>,
         make_binding: impl FnOnce(Option<&Expr>, Option<Idx<KeyAnnotation>>) -> Binding,
         ensure_assigned: bool,
+        store: Store,
     ) {
         if Ast::is_synthesized_empty_name(name) {
             // Parser error recovery can synthesize empty identifiers. Skip creating a definition
@@ -564,9 +694,13 @@ impl<'a> BindingsBuilder<'a> {
         }
         let identifier = ShortIdentifier::expr_name(name);
         let mut user = self.declare_current_idx(Key::Definition(identifier));
-        if ensure_assigned && let Some(assigned) = &mut assigned {
-            self.ensure_expr(assigned, user.usage());
-        }
+        self.ensure_store(
+            assigned.as_deref_mut(),
+            user.usage(),
+            ensure_assigned,
+            store,
+            |_, _| {},
+        );
         // Receiver detection mirrors `bind_single_name_assign`: a same-scope
         // rebind of a name originally bound to a class behaves as if the
         // original `class` declaration were an implicit annotation. We restrict
@@ -640,10 +774,45 @@ impl<'a> BindingsBuilder<'a> {
                     && let Expr::StringLiteral(lit) = &kw.value
                     && lit.as_single_part_string().is_some()
                 {
-                    self.ensure_type(&mut kw.value, None, Evaluation::Eager);
+                    self.ensure_type(&mut kw.value, Evaluation::Eager);
                 }
             }
         }
+    }
+
+    /// The names that `expr`, which has just been bound, assigns with walruses after first reading
+    /// them, given that the walruses it bound recorded their targets from `walruses` on. A write
+    /// gives a name a new value in this scope's flow, while a merge of its narrows does not, so a
+    /// target is assigned after its first read if its value at that read is not its value now. This
+    /// leaves it to the binder to decide where each walrus assigns: in this scope from a
+    /// comprehension or a lambda's defaults, but not from a lambda's body. A traversal of `expr`
+    /// finds the first read: it does not reach the defaults of a lambda, but it reaches every read
+    /// that narrowing tests.
+    fn names_written_after_read(&mut self, expr: &Expr, walruses: usize) -> SmallSet<Name> {
+        fn first_reads<'e>(expr: &'e Expr, reads: &mut SmallMap<Name, &'e ExprName>) {
+            if let Expr::Name(x) = expr
+                && x.ctx == ExprContext::Load
+            {
+                let first = reads.entry(x.id.clone()).or_insert(x);
+                if x.range.start() < first.range.start() {
+                    *first = x;
+                }
+            }
+            expr.recurse(&mut |child| first_reads(child, reads));
+        }
+        let targets: SmallSet<Name> = self.walrus_targets.drain(walruses..).collect();
+        let mut reads = SmallMap::new();
+        first_reads(expr, &mut reads);
+        targets
+            .into_iter()
+            .filter(|name| {
+                reads.get(name).is_some_and(|read| {
+                    let at_read = self.value_idx_at_name_read(ShortIdentifier::expr_name(read));
+                    let now = self.scopes.binding_idx_for_name(name).map(|(idx, _)| idx);
+                    !matches!((at_read, now), (Some(at_read), Some(now)) if self.flow_idx_is(name, now, at_read))
+                })
+            })
+            .collect()
     }
 
     /// Handle single assignment: this is closely related to `bind_target_name`, but
@@ -718,26 +887,25 @@ impl<'a> BindingsBuilder<'a> {
             !is_definitely_type_alias && receiver_idx.is_none() && self.infer_with_first_use();
         let scope_idx = current.idx();
         let type_alias_index = is_definitely_type_alias.then(|| self.type_alias_index(name));
-        let mut tparams = None;
+        // The names the value assigns after reading them (see `NarrowOps::without_stale_tests`).
+        let mut written_after_read = SmallSet::new();
         if ensure_assigned {
-            if let Some(type_alias_index) = type_alias_index {
-                let mut legacy = LegacyTParamCollector::new(
-                    false,
-                    QuantifiedAnchor::TypeAlias(type_alias_index),
-                );
+            if type_alias_index.is_some() {
                 self.ensure_type_with_usage(
                     &mut value,
-                    Some(&mut legacy),
                     &mut Usage::Static(
                         StaticUsage::TypeExpression(TypeExpressionContext::TypeAliasValue),
                         Evaluation::Eager,
                     ),
                 );
-                tparams = Some(legacy.lookup_keys().into_boxed_slice());
             } else if has_typeform_annotation && value.is_string_literal_expr() {
-                self.ensure_type(&mut value, None, Evaluation::Eager);
+                self.ensure_type(&mut value, Evaluation::Eager);
             } else {
+                let walruses = self.walrus_targets.len();
                 self.ensure_expr(&mut value, current.usage());
+                if self.walrus_targets.len() > walruses {
+                    written_after_read = self.names_written_after_read(&value, walruses);
+                }
             }
         }
         self.ensure_attrs_specifier_type_forward_ref(value.as_mut());
@@ -788,6 +956,9 @@ impl<'a> BindingsBuilder<'a> {
         // Compute def_idx before building the binding, since the NameAssign needs
         // its own idx for partial type inference support.
         let def_idx = current.into_idx();
+        if !written_after_read.is_empty() {
+            self.condition_writes.insert(def_idx, written_after_read);
+        }
         // Only an in-class-body `field()`/`attr.ib()` is an attrs field specifier; gating on the
         // class body keeps this off the hot path for ordinary assignments.
         let attrs_field_specifier = if let Expr::Call(call) = value.as_ref()
@@ -812,6 +983,17 @@ impl<'a> BindingsBuilder<'a> {
                 is_explicit: has_type_alias_qualifier,
             };
             let idx_type_alias = self.insert_binding(key_type_alias, binding_type_alias);
+            // An alias whose value is bound here decides its legacy type parameters from it.
+            let tparams = ensure_assigned.then(|| {
+                let tparams = self.bind_legacy_type_params(
+                    name,
+                    QuantifiedAnchor::TypeAlias(type_alias_index),
+                    false,
+                    LegacyTypeParamsSignature::TypeAlias(idx_type_alias),
+                );
+                self.record_signature_scope(range, tparams, false);
+                tparams
+            });
             Binding::TypeAlias(Box::new(TypeAliasBinding {
                 name: name.id.clone(),
                 tparams: TypeAliasParams::Legacy(tparams),
@@ -829,7 +1011,6 @@ impl<'a> BindingsBuilder<'a> {
                 name_range: name.range,
                 annotation: ann,
                 expr: value,
-                legacy_tparams: tparams,
                 is_in_function_scope: self.scopes.in_function_scope(),
                 is_mutable_capture: (self.scopes.in_class_body()
                     || !self.scopes.in_module_or_class_top_level())

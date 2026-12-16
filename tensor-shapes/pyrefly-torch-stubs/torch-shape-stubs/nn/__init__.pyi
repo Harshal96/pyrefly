@@ -88,6 +88,7 @@ from .modules import (
     LazyInstanceNorm1d as LazyInstanceNorm1d,
     LazyInstanceNorm2d as LazyInstanceNorm2d,
     LazyInstanceNorm3d as LazyInstanceNorm3d,
+    Linear as Linear,
     LocalResponseNorm as LocalResponseNorm,
     LogSigmoid as LogSigmoid,
     LPPool1d as LPPool1d,
@@ -251,23 +252,6 @@ class Buffer[Shape: IntTuple = IntTuple](Tensor[Shape]):
     @overload
     def __new__(cls, data: None = None, persistent: bool = True) -> Tensor: ...
 
-# Linear layer
-class Linear[IN: IntVar, OUT: IntVar](Module):
-    """Applies a linear transformation to the incoming data: y = xA^T + b"""
-
-    weight: Tensor[[OUT, IN]]
-    bias: Tensor[[OUT]] | None
-
-    def __init__(
-        self,
-        in_features: _Int[IN],
-        out_features: _Int[OUT],
-        bias: bool = True,
-        device: Any = None,
-        dtype: Any = None,
-    ) -> None: ...
-    def forward[Bs: IntTuple](self, input: Tensor[[*Bs, IN]]) -> Tensor[[*Bs, OUT]]: ...
-
 # Dropout
 class Dropout(Module):
     """During training, randomly zeroes some of the elements of the input tensor with probability p"""
@@ -311,16 +295,9 @@ class Embedding[NUM_EMB: IntVar, EMB_DIM: IntVar](Module):
         scale_grad_by_freq: bool = False,
         sparse: bool = False,
     ) -> Embedding[N, D]: ...
-
-    # 1D input: [T] -> [T, EMB_DIM]
-    @overload
-    def forward[T: IntVar](self, input: Tensor[[T]]) -> Tensor[[T, EMB_DIM]]: ...
-
-    # 2D input: [B, T] -> [B, T, EMB_DIM]
-    @overload
-    def forward[B: IntVar, T: IntVar](
-        self, input: Tensor[[B, T]]
-    ) -> Tensor[[B, T, EMB_DIM]]: ...
+    def forward[Shape: IntTuple](
+        self, input: Tensor[Shape]
+    ) -> Tensor[[*Shape, EMB_DIM]]: ...
 
 # ModuleDict
 class ModuleDict[T](Module):
@@ -352,7 +329,7 @@ class Sequential[*Ms](Module):
     """
     def __init__(self, *args: *Ms) -> None: ...
     def forward(self, input: Tensor) -> Tensor: ...
-    # The concatenated module types are not tracked, so the result is gradual.
+    # Pyrefly preserves the module pack when both operands have known module lists.
     def __add__(self, other: Sequential) -> Sequential: ...
     def __iadd__(self, other: Sequential) -> Sequential: ...
     def __iter__(self) -> Iterator[Module]: ...

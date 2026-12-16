@@ -809,6 +809,115 @@ def f(x: str | int):
     "#,
 );
 
+// Regression test for https://github.com/pyrefly-org/pyrefly/issues/5826.
+// Reveal numeric unions because numeric assignability can make assert_type accept different members.
+testcase!(
+    test_isinstance_numeric_classes,
+    r#"
+from typing import Literal, Never, assert_type, reveal_type
+
+def explicit_union(cell: float | int | str) -> str:
+    if isinstance(cell, float):
+        reveal_type(cell)  # E: revealed type: float
+        return f"{cell:.2f}"
+    assert_type(cell, int | str)
+    cell.upper()  # E: Object of class `int` has no attribute `upper`
+    return str(cell)
+
+def tuple_target(cell: float | int | str) -> None:
+    if isinstance(cell, (float, str)):
+        reveal_type(cell)  # E: revealed type: float | str
+    else:
+        assert_type(cell, int)
+
+def union_target(cell: complex | float | int | str) -> None:
+    if not isinstance(cell, complex | str):
+        reveal_type(cell)  # E: revealed type: float | int
+
+def class_pattern(cell: float | int | str) -> None:
+    match cell:
+        case float():
+            reveal_type(cell)  # E: revealed type: float
+        case _:
+            assert_type(cell, int | str)
+
+def negated(cell: float | int | str) -> None:
+    if not isinstance(cell, float):
+        assert_type(cell, int | str)
+
+def literal(cell: Literal[1, True] | str) -> None:
+    if isinstance(cell, float):
+        assert_type(cell, Never)
+    else:
+        assert_type(cell, Literal[1, True] | str)
+
+class MyInt(int): pass
+class MyFloat(float): pass
+
+def subclasses(cell: complex | MyFloat | MyInt | str) -> None:
+    if isinstance(cell, complex):
+        assert_type(cell, complex)
+    elif isinstance(cell, float):
+        assert_type(cell, MyFloat)
+    else:
+        assert_type(cell, MyInt | str)
+    "#,
+);
+
+testcase!(
+    test_isinstance_numeric_class_values,
+    r#"
+from typing import assert_type
+
+def classify(cls: type[float], x: int) -> str:
+    if isinstance(x, cls):
+        assert_type(x, int)
+        return x + 1  # E: Returned type `int` is not assignable to declared return type `str`
+    return "missed"
+
+def call(cls: type[int]) -> str:
+    return classify(cls, 1)
+
+def complex_target(cls: type[complex], x: float) -> str:
+    if isinstance(x, cls):
+        assert_type(x, float)
+        return x + 1  # E: Returned type `float` is not assignable to declared return type `str`
+    return "missed"
+
+def tuple_target(cls: type[float], x: int | str) -> None:
+    if isinstance(x, (cls, str)):
+        assert_type(x, int | str)
+
+call(int)
+complex_target(float, 1.0)
+tuple_target(int, 1)
+    "#,
+);
+
+testcase!(
+    test_isinstance_overloaded_union_operator,
+    r#"
+from typing import assert_type
+
+class Selector:
+    def __or__(self, other: object, /) -> type[str]:
+        return str
+
+def inline(selector: Selector, x: int | str) -> str:
+    if isinstance(x, selector | int):
+        assert_type(x, str)
+        return x.upper()
+    return ""
+
+def assigned(selector: Selector, x: int | str) -> str:
+    classinfo = selector | int
+    if isinstance(x, classinfo):
+        assert_type(x, str)
+        return x.upper()
+    return ""
+    "#,
+);
+
 testcase!(
     test_isinstance_any_union_consumed,
     r#"
@@ -1867,6 +1976,41 @@ def f(x: A) -> None:
     "#,
 );
 
+// https://github.com/pyrefly-org/pyrefly/issues/5963
+testcase!(
+    test_typeis_keeps_type_arguments_over_any,
+    r#"
+from collections.abc import Awaitable
+from typing import Any, TypeIs, assert_type, reveal_type
+
+def isawaitable(x: object) -> TypeIs[Awaitable[Any]]: ...
+
+def f(x: Awaitable[int] | int) -> None:
+    if isawaitable(x):
+        reveal_type(x)  # E: revealed type: Awaitable[int]
+    else:
+        assert_type(x, int)
+    "#,
+);
+
+testcase!(
+    test_typeis_union_keeps_typevar_member,
+    r#"
+from collections.abc import Awaitable
+from typing import Any, TypeIs, reveal_type
+
+def isawaitable(x: object) -> TypeIs[Awaitable[Any]]: ...
+
+def f[V](x: Awaitable[V] | V) -> None:
+    if isawaitable(x):
+        reveal_type(x)  # E: revealed type: (Awaitable[Any] & V) | Awaitable[V]
+
+def g[B: int](x: int | B) -> None:
+    if isawaitable(x):
+        reveal_type(x)  # E: revealed type: Awaitable[Any] & B
+    "#,
+);
+
 testcase!(
     test_narrow_and,
     r#"
@@ -2091,6 +2235,180 @@ def g(x: int | str):
         assert_type(x, int)
     if f2(x, ""):
         assert_type(x, str)
+    "#,
+);
+
+testcase!(
+    test_typeguard_callable_object,
+    r#"
+from typing import TypeGuard, assert_type
+
+class IsInt:
+    def __call__(self, value: object) -> TypeGuard[int]:
+        return isinstance(value, int)
+
+is_int = IsInt()
+
+def f(value: object):
+    if is_int(value):
+        assert_type(value, int)
+    else:
+        assert_type(value, object)
+
+def g(value: int | str):
+    if not is_int(value):
+        assert_type(value, int | str)
+    else:
+        assert_type(value, int)
+    "#,
+);
+
+testcase!(
+    test_typeis_callable_object,
+    r#"
+from typing import TypeIs, assert_type
+
+class IsInt:
+    def __call__(self, value: object) -> TypeIs[int]:
+        return isinstance(value, int)
+
+is_int = IsInt()
+
+def f(value: object):
+    if is_int(value):
+        assert_type(value, int)
+
+def g(value: int | str):
+    if not is_int(value):
+        assert_type(value, str)
+    else:
+        assert_type(value, int)
+    "#,
+);
+
+testcase!(
+    test_callable_object_generic_predicates,
+    r#"
+from typing import Protocol, TypeGuard, TypeIs, assert_type
+
+class IsInstance[T]:
+    def __call__(self, value: object) -> TypeIs[T]: ...
+
+class IsInt(IsInstance[int]):
+    pass
+
+class Predicate[T](Protocol):
+    def __call__(self, value: object) -> TypeGuard[T]: ...
+
+def f(value: int | str, is_str: Predicate[str]):
+    if IsInt()(value):
+        assert_type(value, int)
+    else:
+        assert_type(value, str)
+    if is_str(value):
+        assert_type(value, str)
+    else:
+        assert_type(value, int | str)
+    "#,
+);
+
+testcase!(
+    test_callable_object_overloaded_typeis,
+    r#"
+from typing import TypeIs, assert_type, overload
+
+class IsInstance:
+    @overload
+    def __call__(self, value: object, kind: type[int]) -> TypeIs[int]: ...
+    @overload
+    def __call__(self, value: object, kind: type[str]) -> TypeIs[str]: ...
+    def __call__(self, value: object, kind: type) -> bool:
+        return isinstance(value, kind)
+
+def f(value: int | str, is_instance: IsInstance):
+    if is_instance(value, int):
+        assert_type(value, int)
+    else:
+        assert_type(value, str)
+    if is_instance(value, str):
+        assert_type(value, str)
+    else:
+        assert_type(value, int)
+    "#,
+);
+
+testcase!(
+    test_callable_object_generic_self,
+    r#"
+from typing import Self, TypeIs, assert_type
+
+class IsInstance:
+    def __call__[T](self, value: object, kind: type[T]) -> TypeIs[T]:
+        return isinstance(value, kind)
+
+    def check(self: Self, value: int | str):
+        if self(value, int):
+            assert_type(value, int)
+        else:
+            assert_type(value, str)
+    "#,
+);
+
+testcase!(
+    test_typeis_bound_typevar_callable_object,
+    r#"
+from typing import TypeIs, assert_type
+
+class IsInt:
+    def __call__(self, value: object) -> TypeIs[int]: ...
+
+def f[T: IsInt](is_int: T, value: int | str):
+    if is_int(value):
+        assert_type(value, int)
+    else:
+        assert_type(value, str)
+    "#,
+);
+
+testcase!(
+    test_typeis_union_of_callable_objects,
+    r#"
+from typing import TypeIs, assert_type
+
+class IsInt1:
+    def __call__(self, value: object) -> TypeIs[int]: ...
+
+class IsInt2:
+    def __call__(self, value: object) -> TypeIs[int]: ...
+
+def f(is_int: IsInt1 | IsInt2, value: int | str):
+    if is_int(value):
+        assert_type(value, int)
+    else:
+        assert_type(value, str)
+    "#,
+);
+
+testcase!(
+    test_overload_mixing_typeis_and_typeguard,
+    r#"
+from typing import TypeGuard, TypeIs, assert_type, overload
+
+@overload
+def check(value: object, kind: type[int]) -> TypeIs[int]: ...
+@overload
+def check(value: object, kind: type[str]) -> TypeGuard[str]: ...
+def check(value: object, kind: type) -> bool: ...
+
+def f(value: int | str):
+    if check(value, str):
+        assert_type(value, str)
+    else:
+        assert_type(value, int | str)
+    if check(value, int):
+        assert_type(value, int)
+    else:
+        assert_type(value, str)
     "#,
 );
 
@@ -4141,6 +4459,232 @@ def reassign_intermediate_condition(
     "#,
 );
 
+// In a nested function, a stored condition narrows a captured name as it does where the function
+// is defined, as long as neither the condition nor the name is assigned after the definition. In
+// the scope of the condition itself, a name read through all of its definitions keeps the narrow.
+testcase!(
+    test_stored_condition_in_nested_function,
+    r#"
+from typing import assert_type
+def get() -> int | None: ...
+G: int | None = get()
+def name(x: int | None) -> None:
+    ok = x is not None
+    def inner() -> None:
+        if ok:
+            assert_type(x, int)
+def condition_reassigned(x: int | None) -> None:
+    ok = x is not None
+    def inner() -> None:
+        if ok:
+            assert_type(x, int | None)
+    ok = True
+def subject_reassigned() -> None:
+    x = get()
+    ok = x is not None
+    def inner() -> None:
+        if ok:
+            assert_type(x, int | None)
+    x = None
+def same_scope() -> None:
+    ok = G is not None
+    if ok:
+        assert_type(G, int)
+G = get()
+"#,
+);
+
+// An `if` whose test is a stored condition guards an initialization through the condition's own
+// name: the narrows the condition carries for its subject follow from that name's test.
+testcase!(
+    test_stored_condition_guards_initialization,
+    r#"
+def f(x: int | None) -> None:
+    ok = x is not None
+    if ok:
+        y = 1
+    if ok:
+        print(y)
+class Box:
+    flag: bool
+def cond() -> bool: ...
+def attribute(b: Box) -> None:
+    ok = b.flag or cond()
+    if ok:
+        y = 1
+    if ok:
+        print(y)
+def negated_attribute(b: Box) -> None:
+    ok = isinstance(b.flag, bool)
+    if not ok:
+        y = 1
+    if ok:
+        return
+    print(y)
+"#,
+);
+
+// A guard applies wherever a path's narrows imply its test, which includes the path through each
+// operand of an `and`, but not the path where either operand of an `or` holds.
+testcase!(
+    test_stored_condition_guards_initialization_under_compound_tests,
+    r#"
+from typing import Callable
+def f(x: int | None, cond: Callable[[], bool], e: bool) -> None:
+    ok = x is not None
+    if ok:
+        y = 1
+    if ok and cond():
+        print(y)
+    if cond() and ok:
+        print(y)
+    if ok and e and cond():
+        print(y)
+    if ok or cond():
+        print(y)  # E: `y` may be uninitialized
+    if not ok:
+        pass
+    else:
+        print(y)
+def g(cond: Callable[[], bool], e: bool, ok: bool) -> None:
+    if ok:
+        y = 1
+    if ok and cond():
+        print(y)
+    if cond() and ok:
+        print(y)
+    if ok and e and cond():
+        print(y)
+    if ok or cond():
+        print(y)  # E: `y` may be uninitialized
+    if not ok:
+        pass
+    else:
+        print(y)
+"#,
+);
+
+// A test in a stored condition that may no longer hold where the condition is tested becomes the
+// unknown test, so the other tests still narrow on the paths where they hold.
+testcase!(
+    test_stored_condition_with_stale_test,
+    r#"
+from typing import assert_type
+def conjunction(x: int | None, xs: list[int]) -> None:
+    ok = x is not None and x in xs
+    if ok:
+        assert_type(x, int)
+    else:
+        assert_type(x, int | None)
+def disjunction(x: int | None, xs: list[int]) -> None:
+    ok = x is None or x in xs
+    if ok:
+        assert_type(x, int | None)
+    else:
+        assert_type(x, int)
+"#,
+);
+
+// A stored condition narrows an attribute of a name as long as neither it nor the attributes before
+// it are written after the test, inside the condition or after it. It does not narrow an item,
+// which `del` can remove without binding the name again.
+testcase!(
+    test_stored_condition_narrows_attribute,
+    r#"
+from typing import assert_type
+class Box:
+    item: int | None
+    items: dict[str, int | None]
+class Crate:
+    box: Box
+def make() -> Box: ...
+def make_crate() -> Crate: ...
+def other() -> bool: ...
+def use(x: Box) -> bool: ...
+def attribute(b: Box) -> None:
+    ok = b.item is not None and other()
+    if ok:
+        assert_type(b.item, int)
+def attribute_written(b: Box) -> None:
+    ok = b.item is not None
+    b.item = None
+    if ok:
+        assert_type(b.item, None)
+def base_reassigned(b: Box, c: Box) -> None:
+    ok = b.item is not None
+    b = c
+    if ok:
+        assert_type(b.item, int | None)
+def stale_test(b: Box, xs: list[int]) -> None:
+    ok = b.item is not None and b.item in xs
+    if ok:
+        assert_type(b.item, int)
+    else:
+        assert_type(b.item, int | None)
+def item(b: Box) -> None:
+    ok = b.items["k"] is not None
+    del b.items["k"]
+    if ok:
+        assert_type(b.items["k"], int | None)
+def nested(b: Box) -> None:
+    ok = b.item is not None
+    def inner() -> None:
+        if ok:
+            assert_type(b.item, int)
+def nested_base_reassigned(b: Box, c: Box) -> None:
+    ok = b.item is not None
+    def inner() -> None:
+        if ok:
+            assert_type(b.item, int | None)
+    b = c
+def base_reassigned_after_test(b: Box) -> None:
+    ok = b.item is not None and (b := make())
+    if ok:
+        assert_type(b.item, int | None)
+def base_reassigned_before_test(b: Box) -> None:
+    ok = (b := make()) and b.item is not None
+    if ok:
+        assert_type(b.item, int)
+def base_reassigned_in_test(b: Box) -> None:
+    ok = (b := make()).item is not None
+    if ok:
+        assert_type(b.item, int | None)
+def base_reassigned_in_comprehension_after_test(b: Box) -> None:
+    ok = b.item is not None and [(b := make()) for _ in range(1)]
+    if ok:
+        assert_type(b.item, int | None)
+def base_reassigned_in_lambda_default_after_test(b: Box) -> None:
+    ok = b.item is not None and (lambda x=(b := make()): x)
+    if ok:
+        assert_type(b.item, int | None)
+def base_reassigned_in_lambda_body(b: Box) -> None:
+    ok = b.item is not None and (lambda: (b := make()))
+    if ok:
+        assert_type(b.item, int)
+def base_reassigned_in_lambda_default_in_comprehension(b: Box) -> None:
+    ok = b.item is not None and [(lambda x=(b := make()): x) for _ in range(1)]
+    if ok:
+        assert_type(b.item, int | None)
+def base_reassigned_in_f_string(b: Box) -> None:
+    ok = b.item is not None and f"{(b := make())}"
+    if ok:
+        assert_type(b.item, int | None)
+def base_reassigned_in_keyword_argument(b: Box) -> None:
+    ok = b.item is not None and use(x=(b := make()))
+    if ok:
+        assert_type(b.item, int | None)
+def prefix_reassigned_after_test(c: Crate) -> None:
+    ok = c.box.item is not None and (c := make_crate())
+    if ok:
+        assert_type(c.box.item, int | None)
+def prefix_written(c: Crate, b: Box) -> None:
+    ok = c.box.item is not None
+    c.box = b
+    if ok:
+        assert_type(c.box.item, int | None)
+"#,
+);
+
 testcase!(
     test_local_var_in_complex_expression,
     r#"
@@ -4984,6 +5528,54 @@ def f(t: int | None, s: int | None, flag: bool) -> None:
 "#,
 );
 
+// A facet narrow joins with the paths that leave the facet alone as a name's narrow does: the
+// facet's own type absorbs the narrow when it is `Any`.
+testcase!(
+    test_facet_narrow_join_keeps_unknown_facet,
+    r#"
+from typing import Any, assert_type
+class Foo:
+    x: int | None
+def f(foo, bar: Any, baz: Foo) -> None:
+    if foo.x is None:
+        pass
+    assert_type(foo.x, Any)
+    if bar.x is None:
+        pass
+    assert_type(bar.x, Any)
+    if foo.y is None:
+        foo.y = 1
+    assert_type(foo.y, Any)
+    if baz.x is None:
+        pass
+    assert_type(baz.x, int | None)
+"#,
+);
+
+// A join of narrows simplifies to the type before them only when that type contains no `Any`,
+// which would be a subset of the join whatever the branches narrowed.
+testcase!(
+    test_narrow_join_keeps_narrows_of_unknown_union,
+    r#"
+from typing import assert_type, Any
+from missing_module import Foo  # E: Cannot find module `missing_module`
+def f(x: Foo | None, flag: bool) -> None:
+    if flag:
+        assert x is not None
+    else:
+        assert x is not None
+    assert_type(x, Any)
+class Bar:
+    foo: Foo | None
+    async def setup(self) -> None: ...
+    async def g(self) -> None:
+        if self.foo is None:
+            await self.setup()
+            assert self.foo is not None
+        assert_type(self.foo, Any)
+"#,
+);
+
 testcase!(
     test_isclass_typeform_class_info,
     r#"
@@ -5430,20 +6022,10 @@ class Env:
     "#,
 );
 
-// An exception can be raised anywhere in a `try` body, including after an assignment, so a
-// handler has to account for every state the body passes through. We give it only the state
-// the body started from, which reports a variable as whatever it held on entry even where
-// that value is impossible. The `assert_type` below records what we say today, not what is
-// correct: `created` is `True` whenever `may_raise` is what raised, so the answer is `bool`.
-//
-// This reached us as a false `unreachable` on cleanup code guarded by such a flag. The
-// `flag_raised_in_try` case of `test_no_report_for_test_values_only_inference_settles` in
-// `flow_branching.rs` holds that symptom, which no longer reports, because a branch is
-// settled only by declarations. This is the cause, and it is still here: the annotated
-// assignment below is impossible at runtime and we accept it.
+// A handler sees the states where the `try` body may raise: assigning a literal cannot raise, so
+// `may_raise()` is the only point that reaches the handler, after `created = True`.
 testcase!(
-    bug = "An `except` handler narrows to the state before the `try`, not across it",
-    test_except_handler_narrows_to_state_before_try,
+    test_except_handler_sees_state_where_body_raises,
     r#"
 from typing import Literal, assert_type
 
@@ -5456,8 +6038,7 @@ def f() -> None:
         created = True
         may_raise()
     except RuntimeError:
-        assert_type(created, Literal[False])
-        narrowed: Literal[False] = created
+        assert_type(created, Literal[True])
     "#,
 );
 
@@ -5830,6 +6411,34 @@ def checked_cast[T](value: int | str, cls: type[T]) -> T:
     if isinstance(value, cls):
         return value
     raise TypeError()
+    "#,
+);
+
+testcase!(
+    test_isinstance_union_with_typevar_member,
+    r#"
+from collections.abc import Awaitable
+from typing import reveal_type
+
+def f[V](x: int | V) -> None:
+    if isinstance(x, Awaitable):
+        reveal_type(x)  # E: revealed type: Awaitable[Unknown] & V
+    "#,
+);
+
+testcase!(
+    test_isinstance_typevar_disjoint_from_final_class,
+    r#"
+from re import Pattern
+from typing import assert_type, reveal_type
+
+def f[S: (str, bytes)](x: S | Pattern[S]) -> None:
+    if isinstance(x, Pattern):
+        assert_type(x, Pattern[S])
+
+def g[T: str](x: T) -> None:
+    if isinstance(x, Pattern):
+        reveal_type(x)  # E: revealed type: Never
     "#,
 );
 
@@ -6414,4 +7023,157 @@ def f(xs: list[float], flag: bool | None, box: Box) -> None:
     class Inner:
         (xs[0] < 0 or flag) and assert_type(flag, bool | None)
 "#,
+);
+
+// `a < b < c` is `a < b and b < c`, so each comparison narrows its own left operand, and the
+// earlier operands that `is`, or `is` and `==`, chain to it are the same object, or equal to it.
+testcase!(
+    test_chained_comparison_narrows_each_left_operand,
+    r#"
+from typing import Literal, assert_type
+def length(t: tuple[()] | tuple[int], n: Literal[0, 1]) -> None:
+    if len(t) <= n != 0:
+        assert_type(t, tuple[()] | tuple[int])
+        assert_type(n, Literal[1])
+def length_in_middle(t: tuple[()] | tuple[int] | tuple[int, int]) -> None:
+    if 0 < len(t) <= 1:
+        assert_type(t, tuple[()] | tuple[int])
+def is_not(x: bool | None, y: Literal[True]) -> None:
+    if x is not None is not y:  # E: Identity comparison `None is not True` is always True
+        assert_type(x, bool)
+    else:
+        assert_type(x, bool | None)
+def literals(x: Literal[1, 2], y: Literal[1, 2]) -> None:
+    if x < y == 2:
+        assert_type(x, Literal[1, 2])
+        assert_type(y, Literal[2])
+def not_equal(x: Literal["a", "b"], y: Literal["a", "b"]) -> None:
+    if x != y == "a":
+        assert_type(x, Literal["a", "b"])
+        assert_type(y, Literal["a"])
+def identity(x: int | None, y: int | None) -> None:
+    if x is y is None:
+        assert_type(x, None)
+        assert_type(y, None)
+def equality(x: Literal[1, 2], y: Literal[1, 2]) -> None:
+    if x == y == 2:
+        assert_type(x, Literal[2])
+        assert_type(y, Literal[2])
+def equal_then_identical(x: int | None, y: int | None) -> None:
+    if x == y is None:
+        assert_type(x, int | None)
+        assert_type(y, None)
+    "#,
+);
+
+// A condition stored in a name narrows where the name's value is a join of the stored condition
+// and values whose branches are dead at solve time, as when they end in a `NoReturn` call. Where
+// another value is live, or the narrowed name is rebound after the condition, nothing narrows.
+testcase!(
+    test_stored_condition_through_join_with_dead_branches,
+    r#"
+from typing import NoReturn, TypeGuard, assert_type
+
+class A:
+    def a_only(self) -> None: ...
+
+class B: ...
+
+def stop() -> NoReturn: ...
+
+def is_a(x: object) -> TypeGuard[A]: ...
+
+def isinstance_condition(c: A | B, flag: bool) -> None:
+    ok = False
+    if flag:
+        ok = isinstance(c, A)
+    else:
+        ok = True
+        stop()
+    if ok:
+        c.a_only()
+        assert_type(c, A)
+    if not ok:
+        assert_type(c, B)
+
+def negated_condition(c: A | B, flag: bool) -> None:
+    ok = True
+    if flag:
+        ok = not isinstance(c, A)
+    else:
+        stop()
+    if ok:
+        assert_type(c, B)
+
+def none_condition(c: A | None, flag: bool) -> None:
+    ok = False
+    if flag:
+        ok = c is not None
+    else:
+        stop()
+    if ok:
+        assert_type(c, A)
+
+def type_guard_condition(c: A | B, flag: bool) -> None:
+    ok = False
+    if flag:
+        ok = is_a(c)
+    else:
+        stop()
+    if ok:
+        assert_type(c, A)
+
+def live_branch(c: A | B, flag: bool) -> None:
+    ok = True
+    if flag:
+        ok = isinstance(c, A)
+    if ok:
+        assert_type(c, A | B)
+
+def subject_rebound(c: A | B, d: A | B, flag: bool) -> None:
+    ok = False
+    if flag:
+        ok = isinstance(c, A)
+        c = d
+    else:
+        stop()
+    if ok:
+        assert_type(c, A | B)
+    "#,
+);
+
+// In code that is dead only at solve time, a stored condition read through a join whose other
+// branch is dead narrows as the condition stored directly does, which can leave a name `Never`.
+testcase!(
+    test_stored_condition_through_join_in_dead_code,
+    r#"
+from typing import Literal, NoReturn
+
+class T:
+    a: "T"
+    def __bool__(self) -> Literal[True]: ...
+
+def make() -> T: ...
+
+def stop() -> NoReturn: ...
+
+def direct(p: T) -> None:
+    y = p
+    if (x := 14):  # E: Integer literal used as condition
+        return
+    elif (x := 16):  # E: Integer literal used as condition
+        assert (y or (x := 17)) is y  # E: This code is unreachable
+    p.a = p  # E: Assigning to attribute `a` on an object with type `Never` # E: This code is unreachable
+
+def through_join(p: T, flag: bool) -> None:
+    y = p
+    if flag:
+        y = make()
+        stop()
+    if (x := 14):  # E: Integer literal used as condition
+        return
+    elif (x := 16):  # E: Integer literal used as condition
+        assert (y or (x := 17)) is y  # E: This code is unreachable
+    p.a = p  # E: Assigning to attribute `a` on an object with type `Never` # E: This code is unreachable
+    "#,
 );

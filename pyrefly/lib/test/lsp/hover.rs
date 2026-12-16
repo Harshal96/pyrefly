@@ -1329,6 +1329,96 @@ def f(x: int | None) -> None:
     );
 }
 
+// After a `with` statement whose manager may suppress, a name can have only the value it had where
+// the body raised, and the type source finds that value's first use.
+#[test]
+fn hover_shows_first_use_through_suppressing_with() {
+    let code = r#"
+from contextlib import suppress
+
+def g() -> None: ...
+
+def f() -> None:
+    with suppress(ValueError):
+        y = []
+        y.append(1)
+        g()
+        del y
+    y  # pyrefly: ignore[unbound-name]
+#   ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], |state, handle, position| {
+        match get_hover(&state.transaction(), handle, position, false) {
+            Some(Hover {
+                contents: Contents::MarkupContent(markup),
+                ..
+            }) => markup.value,
+            _ => "None".to_owned(),
+        }
+    });
+    assert_eq!(
+        r#"
+# main.py
+12 |     y  # pyrefly: ignore[unbound-name]
+         ^
+```python
+(variable) y: list[int]
+```
+---
+**Type source**
+- Inferred from first use at 9:9: `y.append(1)`
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
+// So does it when the value is one that the join takes only where a branch that jumps out of the
+// body raised.
+#[test]
+fn hover_shows_first_use_through_suppressing_with_of_value_on_jumping_branch() {
+    let code = r#"
+from contextlib import suppress
+
+def g() -> None: ...
+
+def f(cond: bool) -> None:
+    with suppress(ValueError):
+        if cond is True:
+            y = []
+            y.append(1)
+            g()
+            return
+        pass
+    y  # pyrefly: ignore[unbound-name]
+#   ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], |state, handle, position| {
+        match get_hover(&state.transaction(), handle, position, false) {
+            Some(Hover {
+                contents: Contents::MarkupContent(markup),
+                ..
+            }) => markup.value,
+            _ => "None".to_owned(),
+        }
+    });
+    assert_eq!(
+        r#"
+# main.py
+14 |     y  # pyrefly: ignore[unbound-name]
+         ^
+```python
+(variable) y: list[int]
+```
+---
+**Type source**
+- Inferred from first use at 10:13: `y.append(1)`
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
 #[test]
 fn hover_type_source_compound_narrow() {
     let code = r#"
@@ -2025,6 +2115,78 @@ class Widget:
         "got: {}",
         markup.value
     );
+}
+
+#[test]
+fn hover_shows_docstring_for_attribute_assigned_in_init() {
+    let code = r#"
+class Box:
+    def __init__(self) -> None:
+        self.width = 1.0
+        """Width of the box."""
+        self.height: float = 2.0
+        """Height of the box."""
+
+box = Box()
+box.width
+#   ^
+box.height
+#   ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(report.contains("Width of the box."), "{report}");
+    assert!(report.contains("Height of the box."), "{report}");
+}
+
+#[test]
+fn hover_on_init_attribute_docstring_in_closed_library() {
+    let lib = r#"
+class Box:
+    def __init__(self, width: float) -> None:
+        self.width = width
+        """Width of the box."""
+"#;
+    let main = "from lib import Box\nBox(1.0).width\n#        ^\n";
+    let report = get_test_report_with_closed_library(lib, main);
+    assert!(report.contains("Width of the box."), "{report}");
+}
+
+#[test]
+fn hover_on_unpacked_attributes_assigned_in_init_shows_docstring() {
+    let code = r#"
+class Box:
+    def __init__(self) -> None:
+        self.width, [self.height, *self.rest] = 1.0, [2.0, 3.0]
+        """Size of the box."""
+
+box = Box()
+box.width
+#   ^
+box.rest
+#   ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert_eq!(report.matches("Size of the box.").count(), 2, "{report}");
+}
+
+#[test]
+fn hover_on_init_attribute_ignores_string_after_assignment_to_another_object() {
+    let code = r#"
+class Lid:
+    width: float = 0.0
+
+class Box:
+    def __init__(self, lid: Lid) -> None:
+        lid.width = 1.0
+        """Not the docs of Box.width."""
+        self.width = 2.0
+
+Box(Lid()).width
+#          ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(report.contains("(attribute) width: float"), "{report}");
+    assert!(!report.contains("Not the docs of Box.width."), "{report}");
 }
 
 #[test]
@@ -3594,6 +3756,22 @@ from mymod.submod.deep import Bar
     assert!(
         report.contains("mymod.submod.deep: Module[mymod]"),
         "Expected hover to show full module name 'mymod.submod.deep', got: {report}"
+    );
+}
+
+#[test]
+fn hover_on_struct_pack_assignment_alias() {
+    let code = r#"
+import struct
+encode = struct.pack
+encode(">i", 1)
+#^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], get_test_report);
+    assert!(report.contains("(function) encode"), "{report}");
+    assert!(
+        report.contains("Return a bytes object containing"),
+        "{report}"
     );
 }
 

@@ -2,7 +2,7 @@
 
 [package]
 name = "pyrefly"
-version = "1.6.0-dev.4"
+version = "1.6.0-dev.5"
 authors = ["Meta"]
 edition = "2024"
 description = "A fast type checker and language server for Python"
@@ -51,7 +51,7 @@ harness = false
 
 [dependencies]
 annotate-snippets = "0.12.17"
-anstream = "1.0.0"
+anstream = "1.0.1"
 anyhow = "1.0.105"
 append-only-vec = "0.1.10"
 arc-swap = { version = "1.9.4", features = ["weak"] }
@@ -70,7 +70,7 @@ fuzzy-matcher = "0.3.7"
 fxhash = "0.2.1"
 glob = "0.3.4"
 indicatif = { version = "0.18.6", features = ["futures", "improved_unicode", "rayon", "tokio"] }
-itertools = "0.15.0"
+itertools = "0.16.0"
 lsp-server = "0.10.0"
 lsp_types = { package = "gen-lsp-types", version = "0.11.0", features = ["url"] }
 num-traits = { version = "0.2.19", default-features = false }
@@ -91,13 +91,13 @@ pyrefly_types = { path = "../crates/pyrefly_types" }
 pyrefly_util = { path = "../crates/pyrefly_util" }
 rayon = "1.12.0"
 regex = "1.13.2"
-ruff_notebook = "0.0.23"
-ruff_python_ast = { version = "0.0.23", features = ["serde"] }
-ruff_python_parser = { version = "0.0.23", features = ["stacker"] }
-ruff_source_file = "0.0.23"
-ruff_text_size = "0.0.23"
+ruff_notebook = "0.0.24"
+ruff_python_ast = { version = "0.0.24", features = ["serde"] }
+ruff_python_parser = { version = "0.0.24", features = ["stacker"] }
+ruff_source_file = "0.0.24"
+ruff_text_size = "0.0.24"
 scip = "0.10"
-serde = { version = "1.0.229", features = ["derive", "rc"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = { version = "1.0.157", features = ["alloc", "float_roundtrip", "raw_value", "unbounded_depth"] }
 serde_repr = "0.1.21"
 similar = { version = "3.2.1", features = ["bytes", "inline", "unicode"] }
@@ -109,7 +109,7 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["macros", "rt"] }
 toml = { version = "1.2.1", features = ["preserve_order"] }
 tracing = { version = "0.1.44", features = ["attributes", "valuable"] }
-uuid = { version = "1.29.1", features = ["rng-getrandom", "v4"] }
+uuid = { version = "1.29.3", features = ["rng-getrandom", "v4"] }
 vec1 = { version = "1.12.1", features = ["serde"] }
 web-time = "1.1.0"
 xxhash-rust = { version = "0.8.19", features = ["xxh64"] }

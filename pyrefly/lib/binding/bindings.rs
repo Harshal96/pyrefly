@@ -5,9 +5,11 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::borrow::Cow;
 use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Display;
+use std::iter;
 use std::mem;
 use std::slice;
 use std::str::FromStr;
@@ -16,7 +18,6 @@ use std::sync::OnceLock;
 
 use dupe::Dupe;
 use fxhash::FxHashMap;
-use itertools::Itertools;
 use pyrefly_config::base::InferReturnTypes;
 use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_graph::index::Idx;
@@ -58,9 +59,11 @@ use pyrefly_util::gas::Gas;
 use pyrefly_util::suggest::Candidate;
 use pyrefly_util::suggest::Search;
 use pyrefly_util::visit::Visit;
+use ruff_python_ast::AtomicNodeIndex;
 use ruff_python_ast::BoolOp;
 use ruff_python_ast::Expr;
 use ruff_python_ast::ExprAttribute;
+use ruff_python_ast::ExprLambda;
 use ruff_python_ast::ExprName;
 use ruff_python_ast::Identifier;
 use ruff_python_ast::ModModule;
@@ -79,7 +82,6 @@ use starlark_map::Hashed;
 use starlark_map::small_map::SmallMap;
 use starlark_map::small_set::SmallSet;
 use thin_vec::ThinVec;
-use vec1::Vec1;
 
 use crate::binding::binding::AnnotationTarget;
 use crate::binding::binding::Binding;
@@ -88,7 +90,7 @@ use crate::binding::binding::BindingClass;
 use crate::binding::binding::BindingDjangoRelations;
 use crate::binding::binding::BindingExpect;
 use crate::binding::binding::BindingExport;
-use crate::binding::binding::BindingLegacyTypeParam;
+use crate::binding::binding::BindingLegacyTypeParams;
 use crate::binding::binding::BindingTParamDefault;
 use crate::binding::binding::BindingTParamRestriction;
 use crate::binding::binding::BranchInfo;
@@ -97,8 +99,8 @@ use crate::binding::binding::ExhaustivenessKind;
 use crate::binding::binding::FirstUse;
 use crate::binding::binding::FunctionParameter;
 use crate::binding::binding::GateCondition;
-use crate::binding::binding::ImportAlias;
 use crate::binding::binding::ImportBinding;
+use crate::binding::binding::IsAsync;
 use crate::binding::binding::Key;
 use crate::binding::binding::KeyAnnotation;
 use crate::binding::binding::KeyClass;
@@ -107,7 +109,7 @@ use crate::binding::binding::KeyDecoratedFunction;
 use crate::binding::binding::KeyDjangoRelations;
 use crate::binding::binding::KeyExpect;
 use crate::binding::binding::KeyExport;
-use crate::binding::binding::KeyLegacyTypeParam;
+use crate::binding::binding::KeyLegacyTypeParams;
 use crate::binding::binding::KeyRead;
 use crate::binding::binding::KeyTParamDefault;
 use crate::binding::binding::KeyTParamRestriction;
@@ -122,8 +124,7 @@ use crate::binding::binding::LambdaKind;
 use crate::binding::binding::LambdaParamId;
 use crate::binding::binding::LastPath;
 use crate::binding::binding::LastStmt;
-use crate::binding::binding::LegacyTypeParamModule;
-use crate::binding::binding::LegacyTypeParamSource;
+use crate::binding::binding::LegacyTypeParamsSignature;
 use crate::binding::binding::NarrowUseLocation;
 use crate::binding::binding::ReadEntry;
 use crate::binding::binding::ReadKind;
@@ -146,6 +147,7 @@ use crate::binding::narrow::NarrowOp;
 use crate::binding::narrow::NarrowOps;
 use crate::binding::pytest::PytestBindingInfo;
 use crate::binding::pytest::is_pytest_fixture_function;
+use crate::binding::raises::Op;
 use crate::binding::scope::Exportable;
 use crate::binding::scope::FlowIdx;
 use crate::binding::scope::FlowStyle;
@@ -201,8 +203,6 @@ pub(crate) enum NameLookupResult {
         value_idx: Option<Idx<Key>>,
         initialized: InitializationStatus,
         is_module_scope: bool,
-        /// Does this name resolve to a type parameter outside the current class's scope?
-        is_outer_class_type_parameter: bool,
         /// When this name resolves to a member of an enclosing class, the binding that an eager
         /// read finds instead. See `Bindings::class_scope_fallback`.
         class_scope_fallback: Option<Idx<Key>>,
@@ -491,6 +491,32 @@ pub(crate) struct SlotEntry {
     pub(crate) class_idx: Idx<KeyClass>,
 }
 
+/// The body of a class or function, from its first statement to its last. The decorators,
+/// bases, signature and type parameters of the definition lie outside it.
+#[derive(Debug)]
+pub(crate) struct BodyScope {
+    pub(crate) range: TextRange,
+    /// The class whose body this is, or `None` for a function body.
+    pub(crate) class: Option<(Idx<KeyClass>, ClassDefId)>,
+    /// The legacy type parameters of the definition, if it may have any.
+    pub(crate) legacy_tparams: Option<Idx<KeyLegacyTypeParams>>,
+    /// The index of the innermost body that contains this one.
+    parent: Option<u32>,
+}
+
+/// The signature of a definition that may have legacy type parameters: the parameters, return
+/// annotation and docstring of a function, the bases of a class, or the value of a type alias. A
+/// type variable read there is a type parameter of the definition if the definition declares it,
+/// before any enclosing body is consulted.
+#[derive(Debug)]
+pub(crate) struct SignatureScope {
+    pub(crate) range: TextRange,
+    pub(crate) legacy_tparams: Idx<KeyLegacyTypeParams>,
+    /// Whether this is the parameter list of a function, which sees only the type parameters that
+    /// the parameters declare (PEP 612).
+    pub(crate) parameters: bool,
+}
+
 #[derive(Debug)]
 pub(crate) struct Bindings {
     module_info: Module,
@@ -508,6 +534,8 @@ pub(crate) struct Bindings {
     annotated_metadata_ranges: Vec<TextRange>,
     /// Ranges of the types that were read from docstrings, sorted and non-overlapping.
     docstring_type_ranges: Vec<TextRange>,
+    /// Ranges of inactive code, sorted and non-overlapping.
+    inactive_ranges: Vec<TextRange>,
     /// Each entry records an `__all__` name and its range without string delimiters.
     dunder_all_entries: Vec<Identifier>,
     dunder_slots_entries: Vec<SlotEntry>,
@@ -547,13 +575,16 @@ pub(crate) struct Bindings {
     owned_lambda_params: SmallMap<Idx<Key>, Vec<LambdaParamId>>,
     /// Context-dependent parameter reads reached through forwards and narrowing joins.
     lambda_parameter_derived: OnceLock<FxHashMap<Idx<Key>, LambdaParamId>>,
-    /// Class body ranges paired with class indices. Used by the solver to
-    /// recover the enclosing class for an expression that resolves to
-    /// `typing.Self`, without needing a per-`Self`-use bind-time key.
-    /// Populated in source order (parent class bodies before nested ones),
-    /// so a reverse iteration with "first containing range" yields the
-    /// innermost enclosing class.
-    class_scopes: Vec<(TextRange, Idx<KeyClass>)>,
+    /// The bodies of every class and of every function that may have legacy type parameters, in
+    /// source order (enclosing bodies before nested ones).
+    body_scopes: Vec<BodyScope>,
+    /// The headers of `class` statements (type parameters, bases and keywords), paired with their
+    /// classes, in source order. Headers never nest, so at most one entry contains a given range.
+    class_headers: Vec<(TextRange, ClassDefId)>,
+    /// The signatures of the definitions that use possible legacy type variables, sorted by
+    /// start. Signatures never nest, so they are disjoint. Each type that an `__init__` reads
+    /// from the docstring of its class is an entry of its own.
+    signature_scopes: Vec<SignatureScope>,
     /// Call expressions in the base class lists of `class` statements, paired with the classes
     /// they belong to. Call bases never nest, so at most one entry contains a given range.
     call_base_classes: Vec<(TextRange, ClassDefId)>,
@@ -629,6 +660,9 @@ pub(crate) struct BindingsBuilder<'a> {
     pub(crate) annotated_metadata_ranges: Vec<TextRange>,
     /// Ranges of the types that were read from docstrings.
     pub(crate) docstring_type_ranges: Vec<TextRange>,
+    /// Ranges of code that follows an exit taken only because of a test of the environment, e.g.
+    /// the code after `if sys.version_info < (3, 13): return`. See `Bindings::in_inactive_code`.
+    inactive_ranges: Vec<TextRange>,
     pub(crate) lookup: &'a dyn LookupExport,
     pub(crate) sys_info: SysInfo,
     pub(crate) metadata: BindingsMetadata,
@@ -642,6 +676,9 @@ pub(crate) struct BindingsBuilder<'a> {
     pub(crate) scopes: Scopes,
     /// Active only in candidate class bodies, including their parameter-default scopes.
     pub(crate) track_classmethod_uses: bool,
+    /// Whether the type expressions being bound are evaluated where they appear (see
+    /// `BindingsBuilder::with_evaluated_types`).
+    pub(crate) evaluated_types: bool,
     table: BindingTable,
     reads: ReadTable,
     pub(crate) check_unannotated_defs: bool,
@@ -674,6 +711,13 @@ pub(crate) struct BindingsBuilder<'a> {
     /// The range of the boolean operation whose value was bound last, its operator, and the names
     /// that its path through every operand initializes and the merge after it does not.
     pub(crate) bool_op_initializations: Option<(TextRange, BoolOp, Vec<Name>)>,
+    /// For each name assignment whose value assigns names with walruses after reading them, those
+    /// names, which a condition stored in the name can no longer narrow by their attributes (see
+    /// `NarrowOps::without_stale_tests`).
+    pub(crate) condition_writes: SmallMap<Idx<Key>, SmallSet<Name>>,
+    /// The targets of the walruses bound so far, in the order they were bound, from which an
+    /// assignment takes those its value bound.
+    pub(crate) walrus_targets: Vec<Name>,
     /// The `Key::PromotedRead` each promoted key's reads share, by the key it promotes.
     promoted_reads: SmallMap<Idx<Key>, Idx<Key>>,
     /// Yield and yield-from indices for lambdas that contain yields.
@@ -691,11 +735,12 @@ pub(crate) struct BindingsBuilder<'a> {
     /// For each class, the first declaration of each parameter name of the `__new__` and
     /// `__init__` in its body, except the receiver. Filled only with `linked_definitions`.
     constructor_parameters: SmallMap<Idx<KeyClass>, SmallMap<Name, TextRange>>,
-    /// Class body ranges paired with class indices, populated as
-    /// `class_def_inner` enters each class body. The solver uses this to
-    /// recover the enclosing class for a given expression range without
-    /// needing a per-`Self`-use bind-time key.
-    pub(crate) class_scopes: Vec<(TextRange, Idx<KeyClass>)>,
+    /// See `BindingsInner::body_scopes`.
+    pub(crate) body_scopes: Vec<BodyScope>,
+    /// See `BindingsInner::class_headers`.
+    pub(crate) class_headers: Vec<(TextRange, ClassDefId)>,
+    /// See `BindingsInner::signature_scopes`. Populated in binding order, sorted when finished.
+    pub(crate) signature_scopes: Vec<SignatureScope>,
     /// Call bases of `class` statements, paired with their classes' definition indices.
     pub(crate) call_base_classes: Vec<(TextRange, ClassDefId)>,
     class_field_definitions: SmallMap<Idx<Key>, KeyClassField>,
@@ -799,6 +844,14 @@ impl Bindings {
     /// annotation.
     pub(crate) fn in_annotated_metadata(&self, range: TextRange) -> bool {
         ranges_contain(&self.annotated_metadata_ranges, range)
+    }
+
+    /// Whether `range` lies inside code that the configuration rules out by a test of the
+    /// environment, but that is still bound because it follows the test rather than being nested
+    /// in it. Like the suites such a test rules out directly, which are not bound at all, the code
+    /// is live under another configuration, so it only reports name resolution errors.
+    pub(crate) fn in_inactive_code(&self, range: TextRange) -> bool {
+        ranges_contain(&self.inactive_ranges, range)
     }
 
     /// Whether `range` lies inside a type that was read from a docstring. Such a type is not part
@@ -947,15 +1000,68 @@ impl Bindings {
     /// Returns the innermost class whose body range contains `range`, or
     /// `None` if `range` is not inside any class body. Used by the solver
     /// to anchor `typing.Self` references to the enclosing class.
-    ///
-    /// `class_scopes` is populated in source/visit order, so reverse
-    /// iteration yields the most-recently-pushed (innermost) class first.
     pub(crate) fn enclosing_class(&self, range: TextRange) -> Option<Idx<KeyClass>> {
-        self.class_scopes
-            .iter()
-            .rev()
-            .find(|(r, _)| r.contains_range(range))
-            .map(|(_, idx)| *idx)
+        self.body_scopes(range)
+            .find_map(|scope| Some(scope.class?.0))
+    }
+
+    /// The class whose header (type parameters, bases and keywords) contains `range`, if any.
+    pub(crate) fn class_header(&self, range: TextRange) -> Option<ClassDefId> {
+        let headers = &self.class_headers;
+        let (header, class) = headers
+            [..headers.partition_point(|(header, _)| header.start() <= range.start())]
+            .last()?;
+        header.contains_range(range).then_some(*class)
+    }
+
+    /// The class and function bodies that contain `range`, innermost first.
+    pub(crate) fn body_scopes(&self, range: TextRange) -> impl Iterator<Item = &BodyScope> {
+        let range = self.shape_declarations.annotation_range(range);
+        // Bodies are recorded in source order and nest, so the last one that starts at or before
+        // `range` is the innermost body around it, or a body nested in one of those.
+        let scopes = &self.body_scopes;
+        let last = scopes
+            .partition_point(|scope| scope.range.start() <= range.start())
+            .checked_sub(1);
+        iter::successors(last, |i| scopes[*i].parent.map(|p| p as usize))
+            .map(|i| &scopes[i])
+            .filter(move |scope| scope.range.contains_range(range))
+    }
+
+    /// The legacy type parameters of the definition whose signature contains `range`, and
+    /// whether `range` is in the parameter list of a function.
+    pub(crate) fn signature_legacy_tparams(
+        &self,
+        range: TextRange,
+    ) -> Option<(Idx<KeyLegacyTypeParams>, bool)> {
+        let range = self.shape_declarations.annotation_range(range);
+        let scopes = &self.signature_scopes;
+        let scope = scopes[..scopes.partition_point(|scope| scope.range.start() <= range.start())]
+            .last()?;
+        scope
+            .range
+            .contains_range(range)
+            .then_some((scope.legacy_tparams, scope.parameters))
+    }
+
+    /// The binding that the binding at `idx` forwards to, following forwards and narrows of
+    /// nothing, with its index.
+    pub(crate) fn original_binding(&self, mut idx: Idx<Key>) -> Option<(Idx<Key>, &Binding)> {
+        let mut gas = Gas::new(100);
+        loop {
+            match self.get(idx) {
+                Binding::Forward(next)
+                | Binding::PromoteForward(next)
+                | Binding::ForwardToFirstUse(next)
+                | Binding::Phi(JoinStyle::NarrowOf(next), ..) => {
+                    if gas.stop() {
+                        return None;
+                    }
+                    idx = *next;
+                }
+                binding => return Some((idx, binding)),
+            }
+        }
     }
 
     /// Whether this module contains any ordinary call-expression bases.
@@ -1187,6 +1293,29 @@ impl Bindings {
         }
     }
 
+    /// The ids of the parameters of `lambda`, including `*args` and `**kwargs`.
+    pub(crate) fn lambda_param_ids(
+        &self,
+        lambda: &ExprLambda,
+    ) -> impl Iterator<Item = LambdaParamId> {
+        lambda
+            .parameters
+            .iter()
+            .flat_map(|parameters| {
+                parameters
+                    .iter_non_variadic_params()
+                    .map(|param| param.name())
+                    .chain(
+                        parameters
+                            .vararg
+                            .iter()
+                            .chain(parameters.kwarg.iter())
+                            .map(|param| &param.name),
+                    )
+            })
+            .map(|name| self.get_lambda_param_id(name))
+    }
+
     /// Whether `name` is bound as an experimental `MapIntTuples` mapper parameter.
     pub(crate) fn type_level_lambda_parameter(
         &self,
@@ -1266,10 +1395,11 @@ impl Bindings {
             ShapeComments::default()
         };
         let mut builder = BindingsBuilder {
-            loop_mentions: LoopMentions::default(),
+            loop_mentions: LoopMentions::new(sys_info),
             module_info: module_info.dupe(),
             annotated_metadata_ranges: Vec::new(),
             docstring_type_ranges: Vec::new(),
+            inactive_ranges: Vec::new(),
             lookup,
             sys_info,
             errors,
@@ -1280,6 +1410,7 @@ impl Bindings {
             has_docstring: Ast::has_docstring(&x),
             scopes: Scopes::module(x.range, enable_trace, module_info.path().is_interface()),
             track_classmethod_uses: false,
+            evaluated_types: false,
             table: Default::default(),
             reads: Default::default(),
             check_unannotated_defs,
@@ -1298,6 +1429,8 @@ impl Bindings {
             deferred_captures: Vec::new(),
             checked_reads: Vec::new(),
             bool_op_initializations: None,
+            condition_writes: SmallMap::new(),
+            walrus_targets: Vec::new(),
             promoted_reads: SmallMap::new(),
             lambda_yield_keys: Vec::new(),
             owned_lambda_params: SmallMap::new(),
@@ -1306,7 +1439,9 @@ impl Bindings {
             linked_definitions: enable_trace.then(SmallMap::new),
             overload_chain_parameters: SmallMap::new(),
             constructor_parameters: SmallMap::new(),
-            class_scopes: Vec::new(),
+            body_scopes: Vec::new(),
+            class_headers: Vec::new(),
+            signature_scopes: Vec::new(),
             call_base_classes: Vec::new(),
             class_field_definitions: SmallMap::new(),
             parameter_definitions: SmallSet::new(),
@@ -1326,6 +1461,12 @@ impl Bindings {
             pending_gate: None,
         };
         builder.init_static_scope(&x.body, true);
+        if module_info.key().overlay().is_some() {
+            builder.bind_overlay_imports(exports);
+        }
+        // The `KeyExport` entries of a partial file's names from the module beneath it are inserted
+        // after the exportables loop, which only covers names in scope.
+        let upstream_exports = builder.bind_upstream_exports(exports);
         if module_info.name() != ModuleName::builtins() {
             builder.check_builtin_module(ModuleName::builtins(), false);
             if module_info.name() != ModuleName::extra_builtins() {
@@ -1333,6 +1474,7 @@ impl Bindings {
             }
         }
         builder.inject_shadowed_implicit_builtins();
+        builder.inject_nested_globals();
         builder.inject_globals();
         builder.stmts(x.body, &NestingContext::toplevel());
         assert_eq!(builder.scopes.loop_depth(), 0);
@@ -1415,12 +1557,12 @@ impl Bindings {
                 builder.table.insert(KeyExport(key), binding);
             }
         }
-        // Insert KeyExport entries for invalid __all__ names that weren't
-        // already handled by the exportables loop (e.g., a name from builtins
-        // can appear in both exportables and invalid_dunder_all_entries).
-        for (name, key) in invalid_all_exports {
-            if !exported_names.contains(&name) {
-                exported_names.insert(name.clone());
+        // Insert KeyExport entries for the names that a partial shape-stub file gets from the module
+        // beneath it, and for invalid __all__ names, that weren't already handled by the
+        // exportables loop (e.g., a name from builtins can appear in both exportables and
+        // invalid_dunder_all_entries).
+        for (name, key) in upstream_exports.into_iter().chain(invalid_all_exports) {
+            if exported_names.insert(name.clone()) {
                 builder.table.insert(
                     KeyExport(name.clone()),
                     BindingExport::forward_maybe_promote(key, &name),
@@ -1456,6 +1598,7 @@ impl Bindings {
             module_ranges,
             annotated_metadata_ranges: merge_ranges(builder.annotated_metadata_ranges),
             docstring_type_ranges: merge_ranges(builder.docstring_type_ranges),
+            inactive_ranges: merge_ranges(builder.inactive_ranges),
             dunder_all_entries,
             dunder_slots_entries: Vec::new(),
             scope_trace: if enable_trace {
@@ -1478,7 +1621,13 @@ impl Bindings {
             lambda_yield_keys: builder.lambda_yield_keys,
             owned_lambda_params: builder.owned_lambda_params,
             lambda_parameter_derived: OnceLock::new(),
-            class_scopes: builder.class_scopes,
+            body_scopes: builder.body_scopes,
+            class_headers: builder.class_headers,
+            signature_scopes: {
+                let mut signature_scopes = builder.signature_scopes;
+                signature_scopes.sort_by_key(|scope| scope.range.start());
+                signature_scopes
+            },
             call_base_classes: builder.call_base_classes,
             class_field_definitions: builder.class_field_definitions,
             parameter_definitions: builder.parameter_definitions,
@@ -1547,18 +1696,23 @@ impl BindingTable {
         idx
     }
 
-    /// Record the binding of a value to a variable in an Anywhere binding (which
-    /// will take the phi of all values bound at different points). If necessary, we
-    /// insert the Anywhere.
-    fn record_bind_in_anywhere(&mut self, name: Name, range: TextRange, idx: Idx<Key>) {
+    /// The binding of the Anywhere of `name` at `range`, which takes the phi of all values bound
+    /// at different points, inserting it with no values if necessary.
+    fn anywhere_binding(&mut self, name: Name, range: TextRange) -> &mut Binding {
         let phi_idx = self.types.0.insert(Key::Anywhere(Box::new((name, range))));
+        self.types.1.insert_if_missing(phi_idx, || {
+            Binding::Phi(JoinStyle::SimpleMerge, Box::new([]), None)
+        })
+    }
+
+    /// Record the binding of a value to a variable in an Anywhere binding (see
+    /// `anywhere_binding`).
+    fn record_bind_in_anywhere(&mut self, name: Name, range: TextRange, idx: Idx<Key>) {
         let new_branch = BranchInfo {
             value_key: idx,
             reach: None,
         };
-        match self.types.1.insert_if_missing(phi_idx, || {
-            Binding::Phi(JoinStyle::SimpleMerge, Box::new([]), None)
-        }) {
+        match self.anywhere_binding(name, range) {
             Binding::Phi(_, branches, _) => {
                 let mut v = std::mem::take(branches).into_vec();
                 v.push(new_branch);
@@ -1803,18 +1957,9 @@ impl<'a> BindingsBuilder<'a> {
         }
     }
 
-    fn insert_implicit_builtin_binding(&mut self, idx: Idx<Key>, module: ModuleName, name: &Name) {
+    fn insert_implicit_import_binding(&mut self, idx: Idx<Key>, module: ModuleName, name: &Name) {
         if self.idx_to_binding(idx).is_none() {
-            self.insert_binding_idx(
-                idx,
-                Binding::Import(Box::new(ImportBinding {
-                    module,
-                    name: name.clone(),
-                    alias: ImportAlias::NoAlias,
-                    check_deprecated: None,
-                    fallback: None,
-                })),
-            );
+            self.insert_binding_idx(idx, Binding::synthetic_import(module, name.clone()));
         }
     }
 
@@ -1845,16 +1990,16 @@ impl<'a> BindingsBuilder<'a> {
     /// to resolve later reads (via `NameReadInfo::Anywhere`), and keeping builtins out of the
     /// flow avoids them being lifted into a fork base and merged into a degenerate Phi (which
     /// would silently break later uses, e.g. an `isinstance` call that stops narrowing).
-    fn materialize_implicit_builtin_name(&mut self, name: &Name, module: ModuleName) -> Idx<Key> {
+    fn materialize_implicit_import(&mut self, name: &Name, module: ModuleName) -> Idx<Key> {
         let key = self
             .scopes
-            .add_implicit_builtin_to_module_static(Hashed::new(name), module);
+            .add_implicit_import_to_module_static(Hashed::new(name), module);
         let idx = self.idx_for_promise(key);
-        self.insert_implicit_builtin_binding(idx, module, name);
+        self.insert_implicit_import_binding(idx, module, name);
         idx
     }
 
-    /// Look up a name for reading, returning the `NameReadInfo` including the `ImplicitBuiltin`
+    /// Look up a name for reading, returning the `NameReadInfo` including the `ImplicitImport`
     /// fallback. Thin wrapper over `Scopes::look_up_name_for_read` that supplies the builtin
     /// context (the `lookup` and current module) so call sites don't repeat it.
     pub(crate) fn look_up_name_for_read(&self, name: Hashed<&Name>, usage: &Usage) -> NameReadInfo {
@@ -1862,12 +2007,62 @@ impl<'a> BindingsBuilder<'a> {
             .look_up_name_for_read(name, usage, self.lookup, self.module_info.name())
     }
 
+    /// In the module beneath a partial shape-stub file, make reads of each name that the file also
+    /// defines see the file's definition, which this module refers to by the name they share.
+    fn bind_overlay_imports(&mut self, exports: &Exports) {
+        let module = self.module_info.name();
+        for name in self.lookup.defined_names(module).into_iter().flatten() {
+            let Some(range) = exports.definition_range(&name) else {
+                continue;
+            };
+            let idx = self.insert_binding(
+                Key::OverlayImport(Box::new((name.clone(), range))),
+                Binding::synthetic_import(module, name.clone()),
+            );
+            self.scopes.add_overlay_import(name, idx);
+        }
+    }
+
+    /// In a partial shape-stub file, bind each name that the file exports only because the module
+    /// beneath it does. Returns the bindings, which the file exports. They aren't in any scope, so
+    /// the file's own code must import an upstream name to use it.
+    fn bind_upstream_exports(&mut self, exports: &Exports) -> Vec<(Name, Idx<Key>)> {
+        let Some(upstream) = exports.upstream() else {
+            return Vec::new();
+        };
+        let names: Vec<Name> = exports
+            .exports(self.lookup)
+            .keys()
+            .filter(|name| exports.upstream_of(name, self.lookup).is_some())
+            .cloned()
+            .collect();
+        names
+            .into_iter()
+            .map(|name| {
+                let key = self.insert_binding(
+                    Key::UpstreamExport(Box::new(name.clone())),
+                    Binding::synthetic_import(upstream, name.clone()),
+                );
+                (name, key)
+            })
+            .collect()
+    }
+
     fn inject_shadowed_implicit_builtins(&mut self) {
         for (name, module) in self.scopes.module_shadowed_implicit_builtins() {
             let range = TextRange::default();
             let idx = self.idx_for_promise(Key::Import(Box::new((name.clone(), range))));
-            self.insert_implicit_builtin_binding(idx, module, &name);
+            self.insert_implicit_import_binding(idx, module, &name);
             self.bind_name(&name, idx, FlowStyle::Import(module, name.clone()));
+        }
+    }
+
+    /// Bind the Anywhere of each name of the module that only function or class bodies bind,
+    /// through `global`, so that a read of it has a binding even if no such body is bound, as in
+    /// unreachable code. Each binding in such a body joins it (see `record_bind_in_anywhere`).
+    fn inject_nested_globals(&mut self) {
+        for (name, range) in self.scopes.module_nested_globals() {
+            self.table.anywhere_binding(name, range);
         }
     }
 
@@ -1940,17 +2135,38 @@ impl<'a> BindingsBuilder<'a> {
         self.subsequently_initialized.insert(ann_idx);
     }
 
+    /// The `Key::ContextExit` of the `with` item whose context expression is at `range`, bound
+    /// the first time something asks whether the item may suppress an exception.
+    pub(crate) fn context_exit(&mut self, range: TextRange, kind: IsAsync) -> Idx<Key> {
+        let key = Key::ContextExit(range);
+        if let Some(idx) = self.promised_idx(&key) {
+            return idx;
+        }
+        let context = self.idx_for_promise(Key::ContextExpr(range));
+        self.insert_binding(key, Binding::ContextExit(context, kind))
+    }
+
+    /// The `Key::ContextExit` of the `with` items whose context expressions are at `ranges`.
+    pub(crate) fn context_exits(&mut self, ranges: &[TextRange], kind: IsAsync) -> Box<[Idx<Key>]> {
+        ranges
+            .iter()
+            .map(|range| self.context_exit(*range, kind))
+            .collect()
+    }
+
     /// Allow access to the keys of a path coming from a scan of a function body or of a statement.
     /// These indices will not be dangling under two assumptions:
     /// - we bind the function body (note that this isn't true for, e.g. a `@no_type_check` function!)
     /// - our scan of the function body is consistent with our traversal when binding
     pub(crate) fn last_path(&mut self, path: LastPathExpr) -> LastPath {
-        let key = self.idx_for_promise(match path.last {
-            LastStmt::Expr => Key::StmtExpr(path.expr.range()),
-            LastStmt::With(_) => Key::ContextExpr(path.expr.range()),
-            LastStmt::Exhaustive(range) => Key::Exhaustive(ExhaustivenessKind::Match, range),
-            LastStmt::BranchEnd(range) => Key::BranchEnd(range),
-        });
+        let key = match path.last {
+            LastStmt::Expr => self.idx_for_promise(Key::StmtExpr(path.expr.range())),
+            LastStmt::With(kind) => self.context_exit(path.expr.range(), kind),
+            LastStmt::Exhaustive(range) => {
+                self.idx_for_promise(Key::Exhaustive(ExhaustivenessKind::Match, range))
+            }
+            LastStmt::BranchEnd(range) => self.idx_for_promise(Key::BranchEnd(range)),
+        };
         let guards = path
             .guards
             .iter()
@@ -2073,7 +2289,7 @@ impl<'a> BindingsBuilder<'a> {
     }
 
     pub(crate) fn init_static_scope(&mut self, x: &[Stmt], top_level: bool) {
-        self.scopes.init_current_static(
+        let unreachable_locals = self.scopes.init_current_static(
             x,
             &self.module_info,
             top_level,
@@ -2086,6 +2302,18 @@ impl<'a> BindingsBuilder<'a> {
                     .insert(KeyAnnotation::Annotation(x))
             },
         );
+        // A local that only unreachable code binds has no value: a read raises.
+        for (name, range) in unreachable_locals {
+            let identifier = Identifier {
+                node_index: AtomicNodeIndex::default(),
+                id: name,
+                range,
+            };
+            self.insert_binding(
+                Key::Definition(ShortIdentifier::new(&identifier)),
+                Binding::Any(AnyStyle::Implicit),
+            );
+        }
     }
 
     /// The range to blame when this body turns out to be dead, or `None` when there is nothing to
@@ -2122,6 +2350,49 @@ impl<'a> BindingsBuilder<'a> {
         }
     }
 
+    /// Skip a suite that the configuration rules out, without binding it. `unreachable` says
+    /// whether it is ruled out under every configuration. Python decides from the syntax of a
+    /// body whether it is a generator and which names it declares `global` or `nonlocal`, so a
+    /// `yield` in the suite still makes a function a generator, and the declarations in it apply
+    /// to the whole body: the binder makes them here, as it would at a reachable declaration.
+    pub(crate) fn skip_suite(&mut self, body: &[Stmt], unreachable: bool) {
+        if unreachable {
+            self.report_unreachable_body(body);
+        } else {
+            self.report_inactive_body(body);
+            self.record_environment_names(body);
+        }
+        if Ast::body_contains_yield(body) {
+            self.scopes.mark_has_yield_in_dead_code();
+        }
+        self.declare_skipped_captures(body);
+    }
+
+    /// Declare the names of every `global` and `nonlocal` statement in `body`, including those in
+    /// nested suites but not those in nested functions and classes, which have scopes of their own.
+    fn declare_skipped_captures(&mut self, body: &[Stmt]) {
+        for x in body {
+            match x {
+                Stmt::Global(x) => {
+                    for name in &x.names {
+                        self.declare_mutable_capture(name, MutableCaptureKind::Global);
+                    }
+                }
+                // At module scope, `nonlocal` is a syntax error, which the syntax check reports
+                // wherever it is, and the definitions of the module do not include the names
+                // that a skipped suite declares `nonlocal`.
+                Stmt::Nonlocal(_) if self.scopes.in_module_scope() => {}
+                Stmt::Nonlocal(x) => {
+                    for name in &x.names {
+                        self.declare_mutable_capture(name, MutableCaptureKind::Nonlocal);
+                    }
+                }
+                Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
+                _ => x.recurse(&mut |x| self.declare_skipped_captures(slice::from_ref(x))),
+            }
+        }
+    }
+
     pub(crate) fn stmts(&mut self, xs: ThinVec<Stmt>, parent: &NestingContext) {
         let suite_end = xs.last().map(|x| x.range().end());
         // A suite has at most two dead regions, and the certain one is always last: nothing after
@@ -2130,9 +2401,15 @@ impl<'a> BindingsBuilder<'a> {
         let mut gates: Vec<SuiteGate> = Vec::new();
         let mut gated_end = None;
         let mut certain_start = None;
+        let mut inactive_start = None;
         let mut prev_end = None;
         let mut iter = xs.into_iter().peekable();
         while let Some(x) = iter.next() {
+            // The flow stays terminated once a test of the environment ends it, so everything from
+            // here to the end of the suite is inactive.
+            if inactive_start.is_none() && self.scopes.is_unreachable_from_static_test() {
+                inactive_start = Some(x.range().start());
+            }
             // A leading `yield` is load-bearing and never blamed, so a region starts past it.
             // See `is_empty_generator_yield`.
             let is_yield = is_empty_generator_yield(&x);
@@ -2281,6 +2558,9 @@ impl<'a> BindingsBuilder<'a> {
         if certain_start.is_some() {
             self.in_unreachable_suite = false;
         }
+        if let (Some(start), Some(end)) = (inactive_start, suite_end) {
+            self.inactive_ranges.push(TextRange::new(start, end));
+        }
     }
 
     fn inject_globals(&mut self) {
@@ -2426,9 +2706,6 @@ impl<'a> BindingsBuilder<'a> {
             | Binding::ForwardToFirstUse(idx)
             | Binding::Narrow(idx, ..)
             | Binding::Phi(JoinStyle::NarrowOf(idx), ..) => Some(*idx),
-            Binding::PossibleLegacyTParam(tparam_idx, ..) => {
-                self.idx_to_binding(*tparam_idx).map(|tparam| tparam.idx())
-            }
             _ => None,
         }
     }
@@ -2584,10 +2861,10 @@ impl<'a> BindingsBuilder<'a> {
             .scopes
             .validate_mutable_capture_and_get_key(Hashed::new(&name.id), kind)
         {
-            Ok((key, implicit_builtin_module)) => {
+            Ok((key, implicit_import_module)) => {
                 let idx = self.idx_for_promise(key);
-                if let Some(module) = implicit_builtin_module {
-                    self.insert_implicit_builtin_binding(idx, module, &name.id);
+                if let Some(module) = implicit_import_module {
+                    self.insert_implicit_import_binding(idx, module, &name.id);
                 }
                 Binding::Forward(idx)
             }
@@ -2599,22 +2876,34 @@ impl<'a> BindingsBuilder<'a> {
                 return;
             }
             Err(error) => {
-                let should_suppress = (matches!(kind, MutableCaptureKind::Nonlocal)
-                    && in_module_scope)
-                    || (matches!(kind, MutableCaptureKind::Global)
-                        && matches!(error, MutableCaptureError::NotFound)
-                        && self
-                            .scopes
-                            .global_capture_self_defined(Hashed::new(&name.id)));
+                let should_suppress =
+                    matches!(kind, MutableCaptureKind::Nonlocal) && in_module_scope;
                 if !should_suppress {
                     self.error(name.range, ErrorKind::UnknownName, error.message(name));
                 }
                 Binding::Any(AnyStyle::Error)
             }
         };
-        // Insert that type into the current flow.
+        // Insert that type into the current flow. A `nonlocal` capture of a local that never has
+        // a value has none either. A name that only this body binds, through this declaration, is
+        // unset here unless an earlier run of the body bound it, so it may be unset until the body
+        // binds it.
         let idx = self.insert_binding(Key::MutableCapture(ShortIdentifier::new(name)), binding);
-        self.bind_name(&name.id, idx, FlowStyle::Other);
+        let style = if matches!(kind, MutableCaptureKind::Nonlocal)
+            && self.scopes.nonlocal_target_never_bound(&name.id)
+        {
+            FlowStyle::Uninitialized
+        } else if self.scopes.binds_nested_global_alone(&name.id) {
+            FlowStyle::PossiblyUninitialized
+        } else {
+            FlowStyle::Other
+        };
+        // Such a capture, like `x: int`, declares a name that nothing has bound yet.
+        let declares_unbound = !matches!(style, FlowStyle::Other);
+        self.bind_name(&name.id, idx, style);
+        if declares_unbound {
+            self.scopes.record_declaration(&name.id);
+        }
     }
 
     /// For names that are read but not locally-defined (implicit captures),
@@ -2632,11 +2921,13 @@ impl<'a> BindingsBuilder<'a> {
             let name_read_info = self.look_up_name_for_read(hashed_name, &Usage::Inspection);
             // We only seed captures that resolve to an enclosing static entry (`Anywhere`), which
             // includes already-materialized builtins. A not-yet-materialized builtin
-            // (`ImplicitBuiltin`), a flow value, or a missing name are resolved when the inner
+            // (`ImplicitImport`), a flow value, or a missing name are resolved when the inner
             // function actually reads the name, so there is nothing to seed here.
+            // A capture of a local that never has a value is not seeded, so a read reports it.
             if let NameReadInfo::Anywhere {
                 key,
-                implicit_builtin_module,
+                implicit_import_module,
+                initialized: InitializationStatus::Initialized,
                 ..
             } = name_read_info
             {
@@ -2648,13 +2939,13 @@ impl<'a> BindingsBuilder<'a> {
                         // enclosing scope reassigns after this function, is captured with the
                         // values the body can see (see `DeferredCapture`).
                         let several = matches!(key, Key::Anywhere(_));
-                        let deferred = implicit_builtin_module.is_none()
+                        let deferred = implicit_import_module.is_none()
                             && (several
                                 || (capture_info.reassigned_after
                                     && matches!(key, Key::Definition(_))));
                         let idx = self.idx_for_promise(key);
-                        if let Some(module) = implicit_builtin_module {
-                            self.insert_implicit_builtin_binding(idx, module, &name);
+                        if let Some(module) = implicit_import_module {
+                            self.insert_implicit_import_binding(idx, module, &name);
                         }
                         // A builtin that the module's definitions shadow is not a value the
                         // module gives the name.
@@ -2691,7 +2982,7 @@ impl<'a> BindingsBuilder<'a> {
                         }
                     }
                 };
-                let style = implicit_builtin_module
+                let style = implicit_import_module
                     .map(|module| FlowStyle::Import(module, name.clone()))
                     .or_else(|| {
                         self.scopes
@@ -2767,7 +3058,6 @@ impl<'a> BindingsBuilder<'a> {
                     value_idx,
                     initialized,
                     is_module_scope: false,
-                    is_outer_class_type_parameter: false,
                     class_scope_fallback: None,
                 }
             }
@@ -2776,14 +3066,14 @@ impl<'a> BindingsBuilder<'a> {
                 initialized,
                 is_module_scope,
                 is_class_scope,
-                implicit_builtin_module,
+                implicit_import_module,
             } => {
                 self.scopes.mark_parameter_used(name.key());
                 self.scopes.mark_import_used(name.key());
                 self.scopes.mark_variable_used(name.key(), None);
                 let idx = self.idx_for_promise(key);
-                if let Some(module) = implicit_builtin_module {
-                    self.insert_implicit_builtin_binding(idx, module, name.key());
+                if let Some(module) = implicit_import_module {
+                    self.insert_implicit_import_binding(idx, module, name.key());
                 }
                 // NameReadInfo::Anywhere can only be Initialized or Uninitialized
                 if usage.checks_initialization()
@@ -2796,21 +3086,9 @@ impl<'a> BindingsBuilder<'a> {
                         .define_in_current_flow(name, idx, FlowStyle::Other);
                 }
                 // An eager read does not see class members, so it finds the name in an enclosing
-                // scope. An outer class's type parameter is never a fallback, because it needs the
-                // check that `ensure_name` wraps around it.
+                // scope.
                 let class_scope_fallback = if is_class_scope {
-                    match self.lookup_name(name, &mut usage.as_eager()) {
-                        NameLookupResult::Found {
-                            idx,
-                            is_outer_class_type_parameter: false,
-                            ..
-                        } => Some(idx),
-                        NameLookupResult::Found {
-                            is_outer_class_type_parameter: true,
-                            ..
-                        }
-                        | NameLookupResult::NotFound => None,
-                    }
+                    self.lookup_name(name, &mut usage.as_eager()).found()
                 } else {
                     None
                 };
@@ -2819,29 +3097,19 @@ impl<'a> BindingsBuilder<'a> {
                     value_idx: None,
                     initialized,
                     is_module_scope,
-                    is_outer_class_type_parameter: false,
                     class_scope_fallback,
                 }
             }
-            NameReadInfo::ImplicitBuiltin { module } => {
-                let idx = self.materialize_implicit_builtin_name(name.key(), module);
+            NameReadInfo::ImplicitImport { module } => {
+                let idx = self.materialize_implicit_import(name.key(), module);
                 NameLookupResult::Found {
                     idx,
                     value_idx: None,
                     initialized: InitializationStatus::Initialized,
                     is_module_scope: true,
-                    is_outer_class_type_parameter: false,
                     class_scope_fallback: None,
                 }
             }
-            NameReadInfo::OuterClassTypeParameter { key } => NameLookupResult::Found {
-                idx: self.idx_for_promise(key),
-                value_idx: None,
-                initialized: InitializationStatus::Initialized,
-                is_module_scope: false,
-                is_outer_class_type_parameter: true,
-                class_scope_fallback: None,
-            },
             NameReadInfo::NotFound => NameLookupResult::NotFound,
         }
     }
@@ -2859,7 +3127,7 @@ impl<'a> BindingsBuilder<'a> {
             let idx = if let Some(idx) = self.scopes.current_fork_base_idx(name) {
                 self.flow_idx_key(name, idx)
             } else if let NameLookupResult::Found { idx, .. } =
-                self.lookup_name(Hashed::new(name), &mut Usage::Inspection)
+                self.lookup_name(Hashed::new(name), &mut Usage::Narrow)
             {
                 idx
             } else {
@@ -2904,6 +3172,17 @@ impl<'a> BindingsBuilder<'a> {
         self.deferred_bound_names
             .get(&name)
             .map(|read| read.value_idx.unwrap_or(read.lookup_result_idx))
+    }
+
+    /// The keys that this exact name read found: the narrowed value that it reads, and the
+    /// unnarrowed value, if they differ.
+    pub(crate) fn keys_at_name_read(
+        &self,
+        name: ShortIdentifier,
+    ) -> Option<(Idx<Key>, Option<Idx<Key>>)> {
+        self.deferred_bound_names
+            .get(&name)
+            .map(|read| (read.lookup_result_idx, read.value_idx))
     }
 
     /// Return the unnarrowed value binding captured for this exact name read.
@@ -3072,21 +3351,24 @@ impl<'a> BindingsBuilder<'a> {
             deferred.usage,
             Usage::Static(StaticUsage::TypeExpression(_), _)
         ) {
-            self.maybe_insert_implicit_alias_check(read_range, deferred.lookup_result_idx);
+            // A narrow keeps the value that an assignment gave the name, so a read that sees a
+            // narrow is checked against that assignment too.
+            self.maybe_insert_implicit_alias_check(
+                read_range,
+                deferred.value_idx.unwrap_or(deferred.lookup_result_idx),
+            );
         }
     }
 
-    /// Check whether a name used in annotation position resolves to a
-    /// NameAssign with invalid annotation syntax. If so, insert a
+    /// Check whether a name used in annotation position, whose value is `value_idx`, resolves
+    /// to a NameAssign with invalid annotation syntax. If so, insert a
     /// `KeyExpect::ImplicitAliasCheck` binding.
     fn maybe_insert_implicit_alias_check(
         &mut self,
         bound_name_range: TextRange,
-        lookup_result_idx: Idx<Key>,
+        value_idx: Idx<Key>,
     ) {
-        if let Some((_, Some(Binding::NameAssign(na)))) =
-            self.get_original_binding(lookup_result_idx)
-        {
+        if let Some((_, Some(Binding::NameAssign(na)))) = self.get_original_binding(value_idx) {
             if na.annotation.is_some() || na.is_in_function_scope {
                 return;
             }
@@ -3131,6 +3413,15 @@ impl<'a> BindingsBuilder<'a> {
                 Some(Binding::NameAssign(na)) if na.def_idx.is_some() => {
                     return (current, Some((current, na.first_use.clone())));
                 }
+                // The head of a loop whose back edges only wrote facets of the value entering the
+                // loop holds that value, so a read there is a use of it, as it is of a head that
+                // joins no back edge.
+                Some(Binding::LoopPhi(phi)) if phi.written_facets.is_some() => {
+                    return match self.follow_to_partial_type(phi.entering) {
+                        (def_idx, Some(partial)) => (def_idx, Some(partial)),
+                        (_, None) => (current, None),
+                    };
+                }
                 _ => {
                     return (current, None);
                 }
@@ -3148,15 +3439,6 @@ impl<'a> BindingsBuilder<'a> {
         let (_, orig_binding) = self.get_original_binding(start_idx)?;
         match orig_binding? {
             Binding::TypeAlias(x) => Some((x.name.clone(), x.key_type_alias, x.tparams.clone())),
-            // In legacy type alias RHS processing, all names go through
-            // intercept_lookup which wraps them in PossibleLegacyTParam.
-            // By finalize time we can follow through to the original
-            // binding to check whether it's actually a type alias.
-            Binding::PossibleLegacyTParam(legacy_tparam, ..)
-                if let Some(legacy_binding) = self.idx_to_binding(*legacy_tparam) =>
-            {
-                self.follow_to_type_alias(legacy_binding.idx())
-            }
             _ => None,
         }
     }
@@ -3366,6 +3648,10 @@ impl<'a> BindingsBuilder<'a> {
                 self.parameter_definitions.insert(idx);
             }
         }
+        // A class body stores the name in its namespace, whose `__setitem__` may raise.
+        if self.scopes.in_class_body() {
+            self.scopes.raise_point(Op::ClassNamespaceStore);
+        }
         let name = Hashed::new(name);
         let write_info = self
             .scopes
@@ -3376,7 +3662,11 @@ impl<'a> BindingsBuilder<'a> {
                     self.module_info.name(),
                 )
             });
-        if let Some(range) = write_info.anywhere_range {
+        // A `global` declaration binds the name to the module's value of it, which is not a value
+        // that the declaring body gives the name.
+        if let Some(range) = write_info.anywhere_range
+            && !matches!(self.idx_to_key(idx), Key::MutableCapture(_))
+        {
             self.table
                 .record_bind_in_anywhere(name.into_key().clone(), range, idx);
         }
@@ -3528,11 +3818,9 @@ impl<'a> BindingsBuilder<'a> {
         owner: TParamOwner,
         owner_name: TextRange,
         display_owner: Option<Name>,
-    ) -> SmallSet<Name> {
-        let mut names = SmallSet::new();
+    ) {
         for (index, x) in x.type_params.iter_mut().enumerate() {
             let name = x.name().clone();
-            names.insert(name.id.clone());
 
             // Check for shadowing of type parameters in enclosing Annotation scopes
             if self
@@ -3576,7 +3864,7 @@ impl<'a> BindingsBuilder<'a> {
                                     invalid_intvar_constraint = true;
                                     self.ensure_expr(constraint, &mut usage);
                                 } else {
-                                    self.ensure_type_with_usage(constraint, None, &mut type_usage);
+                                    self.ensure_type_with_usage(constraint, &mut type_usage);
                                     constraint_exprs.push(constraint.clone());
                                 }
                             }
@@ -3599,7 +3887,7 @@ impl<'a> BindingsBuilder<'a> {
                         {
                             self.ensure_expr(default_expr, &mut usage);
                         } else {
-                            self.ensure_type_with_usage(default_expr, None, &mut type_usage);
+                            self.ensure_type_with_usage(default_expr, &mut type_usage);
                         }
                         default = Some((**default_expr).clone());
                     }
@@ -3607,14 +3895,14 @@ impl<'a> BindingsBuilder<'a> {
                 }
                 TypeParam::ParamSpec(x) => {
                     if let Some(default_expr) = &mut x.default {
-                        self.ensure_type_with_usage(default_expr, None, &mut type_usage);
+                        self.ensure_type_with_usage(default_expr, &mut type_usage);
                         default = Some((**default_expr).clone());
                     }
                     QuantifiedKind::ParamSpec
                 }
                 TypeParam::TypeVarTuple(x) => {
                     if let Some(default_expr) = &mut x.default {
-                        self.ensure_type_with_usage(default_expr, None, &mut type_usage);
+                        self.ensure_type_with_usage(default_expr, &mut type_usage);
                         default = Some((**default_expr).clone());
                     }
                     QuantifiedKind::TypeVarTuple
@@ -3687,7 +3975,6 @@ impl<'a> BindingsBuilder<'a> {
                 FlowStyle::Other,
             );
         }
-        names
     }
 
     pub(crate) fn bind_narrow_ops(
@@ -3696,12 +3983,19 @@ impl<'a> BindingsBuilder<'a> {
         use_location: NarrowUseLocation,
     ) {
         let implied = self.scopes.implied_none_narrows(narrow_ops);
-        self.scopes.apply_guarded_initializations(narrow_ops);
-        for (name, (op, op_range)) in narrow_ops.0.iter_hashed().chain(implied.0.iter_hashed()) {
+        let guarded = self.scopes.apply_guarded_initializations(narrow_ops);
+        let mut combined = Cow::Borrowed(narrow_ops);
+        for (name, (op, range)) in guarded.0 {
+            // An implied None narrow already has a separate binding for this name.
+            if !implied.0.contains_key(&name) {
+                combined.to_mut().and(name, op, range);
+            }
+        }
+        for (name, (op, op_range)) in combined.0.iter_hashed().chain(implied.0.iter_hashed()) {
             // Narrowing operations should not pin partial types, but they also
             // should not permanently block pinning. Leave the first-use state
             // as Undetermined so a subsequent non-narrowing read can still pin.
-            if let Some(initial_idx) = self.lookup_name(name, &mut Usage::Inspection).found() {
+            if let Some(initial_idx) = self.lookup_name(name, &mut Usage::Narrow).found() {
                 let narrowed_idx = self.insert_binding(
                     Key::Narrow(Box::new((name.into_key().clone(), *op_range, use_location))),
                     Binding::Narrow(initial_idx, Box::new(op.clone()), use_location),
@@ -3791,261 +4085,9 @@ impl<'a> BindingsBuilder<'a> {
     }
 }
 
-#[derive(Debug)]
-pub(crate) enum LegacyTParamId {
-    /// A simple name referring to a legacy type parameter.
-    Name(Identifier),
-    /// A dotted reference to a legacy type parameter. The first `Identifier` is the
-    /// base name looked up in scope; the `Vec1` is the attribute chain applied to it.
-    /// For example `mod.T` is `Attr(mod, [T])` and `pkg.mod.T` is `Attr(pkg, [mod, T])`.
-    Attr(Identifier, Vec1<Identifier>),
-}
-
-impl LegacyTParamId {
-    /// Get the identifier of the name that will actually be bound (for a normal name, this is
-    /// just itself; for a dotted attribute chain it is the base portion, which gets narrowed).
-    fn as_identifier(&self) -> &Identifier {
-        match self {
-            Self::Name(name) => name,
-            Self::Attr(base, _) => base,
-        }
-    }
-
-    /// Create the `Key` actually used to model the legacy type parameter
-    /// name (or an attribute narrow of the base name, if this is an attribute
-    /// of an imported module like `foo.T`) as a type.
-    ///
-    /// Note that the range here is not the range of the full `LegacyTParamId`, but
-    /// just of the name being bound (which in the `Attr` case is just the base
-    /// rather than the entire identifier).
-    fn as_possible_legacy_tparam_key(&self) -> Key {
-        Key::PossibleLegacyTParam(self.as_identifier().range)
-    }
-
-    /// Get the key used to track this potential legacy tparam in the `legacy_tparams` map.
-    fn tvar_name(&self) -> String {
-        match self {
-            Self::Name(name) => name.id.as_str().to_owned(),
-            Self::Attr(base, attrs) => {
-                format!("{base}.{}", attrs.iter().map(|a| a.as_str()).join("."))
-            }
-        }
-    }
-}
-
-impl Ranged for LegacyTParamId {
-    fn range(&self) -> TextRange {
-        match self {
-            Self::Name(name) => name.range,
-            Self::Attr(_, attrs) => attrs.last().range,
-        }
-    }
-}
-
-/// A name we found that might either be a legacy type variable or be a module
-/// that has a legacy type variable as an attribute.
-struct PossibleTParam {
-    id: LegacyTParamId,
-    idx: Idx<Key>,
-    tparam_idx: Idx<KeyLegacyTypeParam>,
-    initialized: InitializationStatus,
-    class_scope_fallback: Option<Idx<Key>>,
-}
-
-enum TParamLookupResult {
-    MaybeTParam(PossibleTParam),
-    NotTParam {
-        idx: Idx<Key>,
-        initialized: InitializationStatus,
-        is_outer_class_type_parameter: bool,
-        class_scope_fallback: Option<Idx<Key>>,
-    },
-    NotFound,
-}
-
-impl TParamLookupResult {
-    fn as_name_lookup_result(&self) -> NameLookupResult {
-        match self {
-            Self::MaybeTParam(possible_tparam) => NameLookupResult::Found {
-                idx: possible_tparam.idx,
-                value_idx: None,
-                initialized: possible_tparam.initialized.clone(),
-                is_module_scope: false,
-                is_outer_class_type_parameter: false,
-                class_scope_fallback: possible_tparam.class_scope_fallback,
-            },
-            Self::NotTParam {
-                idx,
-                initialized,
-                is_outer_class_type_parameter,
-                class_scope_fallback,
-            } => NameLookupResult::Found {
-                idx: *idx,
-                value_idx: None,
-                initialized: initialized.clone(),
-                is_module_scope: false,
-                is_outer_class_type_parameter: *is_outer_class_type_parameter,
-                class_scope_fallback: *class_scope_fallback,
-            },
-            Self::NotFound => NameLookupResult::NotFound,
-        }
-    }
-}
-
-/// Handle intercepting names inside either function parameter/return
-/// annotations or base class lists of classes, in order to check whether they
-/// point at type variable declarations and need to be converted to type
-/// parameters.
-pub(crate) struct LegacyTParamCollector {
-    /// All of the names used. Each one may or may not point at a type variable
-    /// and therefore bind a legacy type parameter.
-    legacy_tparams: SmallMap<String, TParamLookupResult>,
-    /// Are there scoped type parameters? Used to control downstream errors.
-    has_scoped_tparams: bool,
-    /// The definition whose signature or bases use the names.
-    anchor: QuantifiedAnchor,
-}
-
-impl LegacyTParamCollector {
-    pub(crate) fn new(has_scoped_tparams: bool, anchor: QuantifiedAnchor) -> Self {
-        Self {
-            legacy_tparams: SmallMap::new(),
-            has_scoped_tparams,
-            anchor,
-        }
-    }
-
-    /// Get the keys that correspond to the result of checking whether a name
-    /// corresponds to a legacy type param. This is used when actually computing
-    /// the final type parameters for classes and functions, which have to take
-    /// all the names that *do* map to type variable declarations and combine
-    /// them (potentially) with scoped type parameters.
-    pub(crate) fn lookup_keys(&self) -> Vec<Idx<KeyLegacyTypeParam>> {
-        self.legacy_tparams
-            .values()
-            .filter_map(|x| match x {
-                TParamLookupResult::MaybeTParam(possible_tparam) => {
-                    Some(possible_tparam.tparam_idx)
-                }
-                _ => None,
-            })
-            .collect()
-    }
-}
-
 /// The legacy-tparams-specific logic is in a second impl because that lets us define it
 /// just under where the key data structures live.
 impl<'a> BindingsBuilder<'a> {
-    /// Perform a lookup of a name used in either base classes of a class or
-    /// parameter/return annotations of a function.
-    ///
-    /// We have a special "intercepted" lookup to create bindings that allow us
-    /// to later determine whether this name points at a type variable
-    /// declaration, in which case we intercept it to treat it as a type
-    /// parameter in the current scope.
-    pub(crate) fn intercept_lookup(
-        &mut self,
-        legacy_tparams: &mut LegacyTParamCollector,
-        id: LegacyTParamId,
-        usage: &mut Usage,
-    ) -> NameLookupResult {
-        let anchor = AnchorIndex::new(
-            legacy_tparams.anchor,
-            legacy_tparams.legacy_tparams.len() as u32,
-        );
-        let result = legacy_tparams
-            .legacy_tparams
-            .entry(id.tvar_name())
-            .or_insert_with(|| {
-                self.lookup_legacy_tparam(id, usage, legacy_tparams.has_scoped_tparams, anchor)
-            });
-        result.as_name_lookup_result()
-    }
-
-    /// Like `intercept_lookup`, but only resolves via an *existing* entry in the
-    /// legacy tparam collector. Does NOT add a new entry if one doesn't exist.
-    /// Used for `P.args`/`P.kwargs` so that `P` is resolved if already in scope
-    /// (e.g. from `Callable[P, ...]`) but not introduced as a new type parameter.
-    pub(crate) fn try_intercept_lookup(
-        &mut self,
-        legacy_tparams: &mut LegacyTParamCollector,
-        id: &LegacyTParamId,
-    ) -> Option<NameLookupResult> {
-        legacy_tparams
-            .legacy_tparams
-            .get(id.tvar_name().as_str())
-            .map(|result| result.as_name_lookup_result())
-    }
-
-    /// Look up a name that might refer to a legacy tparam. This is used by `intercept_lookup`
-    /// when in a setting where we have to check values currently in scope to see if they are
-    /// legacy type parameters and need to be re-bound into quantified type variables.
-    ///
-    /// The returned value will be:
-    /// - Either::Right(None) if the name is not in scope; we'll just skip it (the same
-    ///   code will be traversed elsewhere, so no need for a duplicate type error)
-    /// - Either::Right(Idx<Key>) if the name is in scope and does not point at a
-    ///   legacy type parameter. In this case, the intercepted lookup should just forward
-    ///   the existing binding.
-    /// - Either::Left(Idx<KeyLegacyTypeParameter>) if the name might be a legacy type
-    ///   parameter. We actually cannot currently be sure; imported names have to be treated
-    ///   as though they *might* be legacy type parameters. Making a final decision is deferred
-    ///   until the solve stage.
-    fn lookup_legacy_tparam(
-        &mut self,
-        id: LegacyTParamId,
-        usage: &mut Usage,
-        has_scoped_type_params: bool,
-        anchor: AnchorIndex,
-    ) -> TParamLookupResult {
-        let name = id.as_identifier();
-        match self.lookup_name(Hashed::new(&name.id), usage) {
-            NameLookupResult::Found {
-                idx: original_idx,
-                initialized,
-                is_outer_class_type_parameter,
-                class_scope_fallback,
-                ..
-            } => {
-                self.mark_does_not_pin_if_first_use(original_idx);
-                // An implicit builtin is never a legacy type variable (the `builtins` module
-                // defines no `TypeVar`s), so don't intercept it as a possible tparam. Doing so
-                // would add a `PossibleLegacyTParam` entry to this scope's static that shadows
-                // the module's `ImplicitBuiltinImport`, hiding the name's builtin-ness from
-                // special-export lookups (e.g. a `bool`/`isinstance` argument).
-                if self.scopes.is_implicit_builtin_name(&name.id) {
-                    return TParamLookupResult::NotTParam {
-                        idx: original_idx,
-                        initialized,
-                        is_outer_class_type_parameter,
-                        class_scope_fallback,
-                    };
-                }
-                let shadows_enclosing_annotation_scope = self
-                    .scopes
-                    .legacy_tparam_shadows_enclosing_annotation_scope(&name.id);
-                match self.lookup_legacy_tparam_from_idx(
-                    id,
-                    original_idx,
-                    initialized.clone(),
-                    has_scoped_type_params,
-                    shadows_enclosing_annotation_scope,
-                    class_scope_fallback,
-                    anchor,
-                ) {
-                    Some(possible_tparam) => TParamLookupResult::MaybeTParam(possible_tparam),
-                    None => TParamLookupResult::NotTParam {
-                        idx: original_idx,
-                        initialized,
-                        is_outer_class_type_parameter,
-                        class_scope_fallback,
-                    },
-                }
-            }
-            NameLookupResult::NotFound => TParamLookupResult::NotFound,
-        }
-    }
-
     /// Whether the narrow `idx` comes only from tests such as `isinstance` or `is not None`: such a
     /// narrow holds wherever a nested function reads the name, as long as the name is not
     /// reassigned. The narrow must reach a test on every path back to the name's value, through
@@ -4081,13 +4123,22 @@ impl<'a> BindingsBuilder<'a> {
                 Some(Binding::Narrow(base, ..)) => pending.push((*base, false)),
                 Some(Binding::Phi(JoinStyle::NarrowOf(base), branches, _)) => {
                     pending.push((*base, false));
+                    // A branch carries the base unchanged if it is the base, or the base gated.
+                    let carries_base = |key: Idx<Key>| {
+                        key == *base
+                            || matches!(
+                                self.idx_to_binding(key),
+                                Some(Binding::Gated(x)) if x.1 == *base
+                            )
+                    };
                     pending.extend(
                         branches
                             .iter()
-                            .filter(|branch| !test || branch.value_key != *base)
+                            .filter(|branch| !test || !carries_base(branch.value_key))
                             .map(|branch| (branch.value_key, test)),
                     );
                 }
+                Some(Binding::Gated(x)) => pending.push((x.1, test)),
                 Some(Binding::Phi(_, branches, _)) if !test => {
                     pending.extend(branches.iter().map(|branch| (branch.value_key, false)));
                 }
@@ -4126,132 +4177,67 @@ impl<'a> BindingsBuilder<'a> {
         Some((original_idx, original_binding))
     }
 
-    /// Perform the inner loop of looking up a possible legacy type parameter, given a starting
-    /// binding. The loop follows `Forward` nodes backward, and returns:
-    /// - Some(...) if we find either a legacy type variable or an import (in which case it *might*
-    ///   be a legacy type variable, so we'll let the solve stage decide)
-    /// - None if we find something that is definitely not a legacy type variable.
-    fn lookup_legacy_tparam_from_idx(
+    /// Bind the key that decides the legacy type parameters of a definition from the type
+    /// expressions in `signature`.
+    pub(crate) fn bind_legacy_type_params(
         &mut self,
-        id: LegacyTParamId,
-        original_idx: Idx<Key>,
-        initialized: InitializationStatus,
-        has_scoped_type_params: bool,
-        shadows_enclosing_annotation_scope: bool,
-        class_scope_fallback: Option<Idx<Key>>,
-        anchor: AnchorIndex,
-    ) -> Option<PossibleTParam> {
-        let (mut original_idx, mut original_binding) = self.get_original_binding(original_idx)?;
-        if shadows_enclosing_annotation_scope {
-            // If we know that the current scope shadows (i.e., re-defines) a legacy tparam from an
-            // enclosing scope, then we need to create a fresh legacy tparam rather than reusing
-            // the one from the enclosing scope.
-            while let Some(Binding::PossibleLegacyTParam(tparam_idx, ..)) = original_binding {
-                (original_idx, original_binding) =
-                    self.get_original_binding(self.idx_to_binding(*tparam_idx)?.idx())?;
-            }
-        }
-        // If we found a potential legacy type variable, first insert the key / binding pair
-        // for the raw lookup, then insert another key / binding pair for the
-        // `CheckLegacyTypeParam`, and return the `Idx<Key>`.
-        let tparam_idx = Self::make_legacy_tparam(&id, original_binding, original_idx)
-            .map(|(k, source)| self.insert_binding(k, BindingLegacyTypeParam { anchor, source }))?;
-        let idx = self.insert_binding(
-            id.as_possible_legacy_tparam_key(),
-            Binding::PossibleLegacyTParam(
-                tparam_idx,
-                has_scoped_type_params,
-                shadows_enclosing_annotation_scope,
-            ),
-        );
-        Some(PossibleTParam {
-            id,
-            idx,
-            tparam_idx,
-            initialized,
-            class_scope_fallback,
-        })
+        name: &Identifier,
+        anchor: QuantifiedAnchor,
+        has_scoped_tparams: bool,
+        signature: LegacyTypeParamsSignature,
+    ) -> Idx<KeyLegacyTypeParams> {
+        self.insert_binding(
+            KeyLegacyTypeParams(ShortIdentifier::new(name)),
+            BindingLegacyTypeParams {
+                anchor,
+                has_scoped_tparams,
+                signature,
+            },
+        )
     }
 
-    /// Given a name (either a bare name or a `<base>.<attribute>`) name, produce
-    /// `Some((key, binding))` if we cannot rule out that the name is a legacy type
-    /// variable; the solver will make the final decision.
-    ///
-    /// To break down "when we cannot rule out":
-    /// - We know for certain that a bare name whose binding is a legacy type
-    ///   variable *is* a legacy type variable
-    /// - We cannot be sure in a few cases:
-    ///   - a bare name that is an imported name
-    ///   - a `module.attr` name, where the base is an imported module
-    ///   - either kind of name and a forward reference where we don't yet know
-    ///     what it will be
-    /// - In all other cases, we know for sure the name is *not* a legacy
-    ///   type variable, and we will return `None`
-    fn make_legacy_tparam(
-        id: &LegacyTParamId,
-        binding: Option<&Binding>,
-        original_idx: Idx<Key>,
-    ) -> Option<(KeyLegacyTypeParam, LegacyTypeParamSource)> {
-        match id {
-            LegacyTParamId::Name(name) => match binding {
-                Some(
-                    Binding::TypeVar(..)
-                    | Binding::ParamSpec(..)
-                    | Binding::TypeVarTuple(..)
-                    | Binding::Import(..),
-                )
-                | None => Some((
-                    KeyLegacyTypeParam(ShortIdentifier::new(name)),
-                    LegacyTypeParamSource::ParamKeyed(original_idx),
-                )),
-                Some(_) => None,
-            },
-            LegacyTParamId::Attr(_, attrs) => match binding {
-                // Allow chaining onto an enclosing class scope's `PossibleLegacyTParam`
-                // (`class C(Generic[mod.T]):`) so methods inside `C` can also quantify
-                // over additional `TypeVar` attributes on `mod` (`def f(self, y: mod.U):`).
-                Some(
-                    Binding::Module(..) | Binding::Import(..) | Binding::PossibleLegacyTParam(..),
-                )
-                | None => Some((
-                    KeyLegacyTypeParam(ShortIdentifier::new(attrs.last())),
-                    LegacyTypeParamSource::ModuleKeyed(Box::new(LegacyTypeParamModule {
-                        base: original_idx,
-                        attrs: attrs.mapped_ref(|a| a.id.clone()),
-                    })),
-                )),
-                Some(_) => None,
-            },
+    /// Record the body of a class or function, unless it is empty.
+    pub(crate) fn record_body_scope(
+        &mut self,
+        body: &[Stmt],
+        class: Option<(Idx<KeyClass>, ClassDefId)>,
+        legacy_tparams: Option<Idx<KeyLegacyTypeParams>>,
+    ) {
+        if let (Some(first), Some(last)) = (body.first(), body.last()) {
+            let range = first.range().cover(last.range());
+            let scopes = &self.body_scopes;
+            debug_assert!(
+                scopes
+                    .last()
+                    .is_none_or(|scope| scope.range.start() <= range.start()),
+                "bodies are recorded in source order"
+            );
+            let parent = iter::successors(scopes.len().checked_sub(1), |i| {
+                scopes[*i].parent.map(|p| p as usize)
+            })
+            .find(|i| scopes[*i].range.contains_range(range))
+            .map(|i| i as u32);
+            self.body_scopes.push(BodyScope {
+                range,
+                class,
+                legacy_tparams,
+                parent,
+            });
         }
     }
 
-    /// Add `Definition` bindings to a class or function body scope for all the names
-    /// referenced in the function parameter/return annotations or the class bases.
-    ///
-    /// We do this so that AnswersSolver has the opportunity to determine whether any
-    /// of those names point at legacy (pre-PEP-695) type variable declarations, in which
-    /// case the name should be treated as a Quantified type parameter inside this scope.
-    pub(crate) fn add_name_definitions(&mut self, legacy_tparams: &LegacyTParamCollector) {
-        // Module attributes sharing a base are chained so that each subsequent possible legacy
-        // type parameter points at the previous.
-        let mut module_heads: SmallMap<Name, Idx<Key>> = SmallMap::new();
-        for entry in legacy_tparams.legacy_tparams.values() {
-            if let TParamLookupResult::MaybeTParam(possible_tparam) = entry {
-                if let LegacyTypeParamSource::ModuleKeyed(module) = &mut self
-                    .idx_to_binding_mut(possible_tparam.tparam_idx)
-                    .expect("a possible legacy type parameter should have a binding")
-                    .source
-                {
-                    let base = possible_tparam.id.as_identifier().id.clone();
-                    if let Some(prior) = module_heads.insert(base, possible_tparam.idx) {
-                        module.base = prior;
-                    }
-                }
-                self.scopes.add_possible_legacy_tparam_to_current_static(
-                    possible_tparam.id.as_identifier(),
-                );
-            }
-        }
+    /// Record the signature of a definition that may have legacy type parameters.
+    pub(crate) fn record_signature_scope(
+        &mut self,
+        range: TextRange,
+        legacy_tparams: Idx<KeyLegacyTypeParams>,
+        parameters: bool,
+    ) {
+        self.signature_scopes.push(SignatureScope {
+            range,
+            legacy_tparams,
+            parameters,
+        });
     }
 
     /// The path of the next definition named `name` in the current scope, and which of the
@@ -4364,6 +4350,7 @@ mod initialization_tests {
 
     use crate::binding::bindings::InitializationStatus;
     use crate::binding::bindings::UnsetNodes;
+    use crate::binding::expr::Usage;
 
     fn is_initialized(
         unset_nodes: &UnsetNodes,
@@ -4373,6 +4360,14 @@ mod initialization_tests {
         status.is_initialized(|latest| {
             unset_nodes.some_path_continues(latest, |key| never.contains(&key.idx()))
         })
+    }
+
+    // Binding a narrow looks up the name it narrows. The lookup is not a read, so it must not
+    // check the name's initialization, which would also mark the name initialized.
+    #[test]
+    fn test_narrow_lookup_does_not_check_initialization() {
+        assert!(!Usage::Narrow.checks_initialization());
+        assert!(Usage::Inspection.checks_initialization());
     }
 
     #[test]

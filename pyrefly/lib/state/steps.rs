@@ -20,8 +20,7 @@ use pyrefly_config::base::ClassDecoratorBehavior;
 use pyrefly_config::base::InferReturnTypes;
 use pyrefly_config::base::RecursionLimitConfig;
 use pyrefly_python::ignore::PhysicalLines;
-use pyrefly_python::module_name::ModuleName;
-use pyrefly_python::module_path::ModulePath;
+use pyrefly_python::module_key::ModuleKey;
 use pyrefly_python::sys_info::SysInfo;
 use pyrefly_types::stdlib::Stdlib;
 use pyrefly_util::uniques::UniqueFactory;
@@ -38,6 +37,8 @@ use crate::error::style::ErrorStyle;
 use crate::export::exports::Exports;
 use crate::export::exports::LookupExport;
 use crate::module::parse::module_parse;
+use crate::module::partial::check_partial_directives;
+use crate::module::partial::resolve_upstream_imports;
 use crate::solver::solver::Solver;
 use crate::solver::solver::SolverConfig;
 use crate::state::errors::ModuleRanges;
@@ -57,8 +58,7 @@ pub(crate) struct PysaContext<'a> {
 
 pub(crate) struct Context<'a, Lookup> {
     pub(crate) require: Require,
-    pub(crate) module: ModuleName,
-    pub(crate) path: &'a ModulePath,
+    pub(crate) key: ModuleKey,
     pub(crate) sys_info: &'a SysInfo,
     pub(crate) memory: &'a MemoryFilesLookup<'a>,
     pub(crate) uniques: &'a UniqueFactory,
@@ -96,6 +96,8 @@ pub(crate) struct ParsedModule {
     errors: ModuleDiagnostics,
     /// Present exactly when the module's diagnostics are computed.
     module_ranges: Option<Arc<ModuleRanges>>,
+    /// Whether the module is a partial shape-stub file.
+    is_partial: bool,
 }
 
 impl ParsedModule {
@@ -104,12 +106,14 @@ impl ParsedModule {
         tokens: Option<Tokens>,
         errors: ModuleDiagnostics,
         module_ranges: Option<Arc<ModuleRanges>>,
+        is_partial: bool,
     ) -> Self {
         Self {
             module: Arc::new(module),
             tokens: tokens.map(Arc::new),
             errors,
             module_ranges,
+            is_partial,
         }
     }
 
@@ -512,10 +516,10 @@ impl Step {
         } else {
             ErrorStyle::Never
         };
-        let (file_contents, self_error) = Load::load_from_path(ctx.path, ctx.memory, ctx.timing);
+        let (file_contents, self_error) =
+            Load::load_from_path(ctx.key.path(), ctx.memory, ctx.timing);
         Arc::new(Load::load_from_data(
-            ctx.module,
-            ctx.path.dupe(),
+            ctx.key,
             error_style,
             file_contents,
             self_error,
@@ -526,7 +530,7 @@ impl Step {
     fn step_ast<Lookup>(ctx: &Context<Lookup>, load: Arc<Load>) -> Arc<ParsedModule> {
         let errors = ErrorCollector::new(load.module_info.dupe(), load.error_style);
         let lines = PhysicalLines::new(load.module_info.contents());
-        let (module, tokens, ignore) = module_parse(
+        let (mut module, tokens, ignore) = module_parse(
             &lines,
             ctx.sys_info.version(),
             load.module_info.source_type(),
@@ -534,6 +538,10 @@ impl Step {
             ctx.require.keep_ast(),
         );
         load.module_info.initialize_ignore(ignore);
+        let is_partial = check_partial_directives(&module.body, &load.module_info, &errors);
+        if is_partial {
+            resolve_upstream_imports(&mut module, load.module_info.name(), &errors);
+        }
         // The ranges serve only to collate the module's diagnostics, so a module whose
         // diagnostics are not computed, such as a dependency, skips the work.
         let module_ranges = (load.error_style != ErrorStyle::Never).then(|| {
@@ -548,6 +556,7 @@ impl Step {
             tokens,
             errors.finish(),
             module_ranges,
+            is_partial,
         ))
     }
 
@@ -562,6 +571,7 @@ impl Step {
         Arc::new(Exports::new(
             &ast.body,
             &load.module_info,
+            ast.is_partial,
             *ctx.sys_info,
             build_symbols,
         ))

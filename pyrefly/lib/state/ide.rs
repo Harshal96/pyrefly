@@ -117,6 +117,8 @@ pub(crate) fn find_definition_key_from(bindings: &Bindings, idx: Idx<Key>) -> Op
                 current_idx = *k;
             }
             Binding::LoopPhi(phi) => current_idx = phi.entering,
+            // A value that a join takes only where its path is live is defined where the value is.
+            Binding::Gated(x) => current_idx = x.1,
             // A `Key::ModuleAlias` binding's `prev` leads back to the original
             // `import foo as x`, one link per submodule import. Each link points to an earlier
             // binding, so the chain can't loop and following it doesn't spend gas.
@@ -127,9 +129,6 @@ pub(crate) fn find_definition_key_from(bindings: &Bindings, idx: Idx<Key>) -> Op
             Binding::Phi(_, branches, _) if !branches.is_empty() => {
                 current_idx = branches[0].value_key
             }
-            Binding::PossibleLegacyTParam(legacy_tparam, ..) => {
-                current_idx = bindings.get(*legacy_tparam).idx();
-            }
             Binding::AssignToSubscript(x)
                 if let Some(idx) = base_read_of_assign_target(&Expr::Subscript(x.0.clone())) =>
             {
@@ -139,9 +138,6 @@ pub(crate) fn find_definition_key_from(bindings: &Bindings, idx: Idx<Key>) -> Op
                 if let Some(idx) = base_read_of_assign_target(&Expr::Attribute(x.attr.clone())) =>
             {
                 current_idx = idx;
-            }
-            Binding::OuterClassTypeParameter(k, _) => {
-                current_idx = *k;
             }
             _ => {
                 // We have reached the end of the forwarding chain, and did not find any definitions
@@ -165,9 +161,6 @@ pub(crate) fn create_intermediate_definition_from(
         match current_binding {
             Binding::Forward(k) | Binding::PromoteForward(k) | Binding::ForwardToFirstUse(k) => {
                 current_binding = bindings.get(*k)
-            }
-            Binding::PossibleLegacyTParam(legacy_tparam, ..) => {
-                current_binding = bindings.get(bindings.get(*legacy_tparam).idx());
             }
             Binding::Import(x) => {
                 return Some(IntermediateDefinition::NamedImport(

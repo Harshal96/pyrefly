@@ -36,7 +36,6 @@ use starlark_map::small_map::SmallMap;
 use crate::binding::binding::KeyClass;
 use crate::binding::binding::LambdaKind;
 use crate::binding::bindings::BindingsBuilder;
-use crate::binding::bindings::LegacyTParamCollector;
 use crate::binding::expr::Usage;
 use crate::binding::scope::FlowIdx;
 use crate::binding::shape_comments::ShapeCommentAnnotation;
@@ -169,6 +168,9 @@ pub(crate) struct ShapeDeclarations {
     scopes: Vec<(TextRange, Arc<ShapeDeclaration>)>,
     classes: Vec<(TextRange, Idx<KeyClass>)>,
     pub(crate) comment_targets: SmallMap<TextRange, BoundShapeComment>,
+    /// The range of each bound comment, with the range of the annotation that it belongs to,
+    /// sorted by start. Comments never overlap.
+    comment_annotations: Vec<(TextRange, TextRange)>,
     /// A diagnostic range for each commented base, avoiding scans of unrelated annotations.
     pub(crate) commented_bases: SmallMap<TextRange, TextRange>,
     /// Binding replaces shape strings with parsed syntax, so keep their original
@@ -181,7 +183,23 @@ impl ShapeDeclarations {
         if self.scopes.is_empty() {
             self.classes.clear();
         }
+        self.comment_annotations
+            .sort_by_key(|(comment, _)| comment.start());
         self
+    }
+
+    /// The range of the annotation that a shape comment containing `range` belongs to, or
+    /// `range` itself outside any comment. A comment payload is part of its annotation, so a
+    /// name read there is in the annotation's scope, although the comment can lie past the end
+    /// of the signature or body that the annotation is in.
+    pub(crate) fn annotation_range(&self, range: TextRange) -> TextRange {
+        let comments = &self.comment_annotations;
+        match comments[..comments.partition_point(|(comment, _)| comment.start() <= range.start())]
+            .last()
+        {
+            Some((comment, annotation)) if comment.contains_range(range) => *annotation,
+            _ => range,
+        }
     }
 
     pub(crate) fn push_class(&mut self, range: TextRange, class: Idx<KeyClass>) {
@@ -193,7 +211,7 @@ impl ShapeDeclarations {
     }
 
     fn enclosing_class(&self, range: TextRange) -> Option<Idx<KeyClass>> {
-        // These ranges cover whole class statements, unlike `Bindings::class_scopes`,
+        // These ranges cover whole class statements, unlike `Bindings::body_scopes`,
         // because annotations in bases and type parameters are evaluated in the
         // enclosing scope but may refer to the class's own declaration.
         self.classes
@@ -265,7 +283,6 @@ impl BindingsBuilder<'_> {
         &mut self,
         annotation: &Expr,
         written_range: TextRange,
-        mut tparams_builder: Option<&mut LegacyTParamCollector>,
         usage: &mut Usage,
     ) {
         let Some(comments) = self.shape_comments.annotations.shift_remove(&written_range) else {
@@ -300,14 +317,11 @@ impl BindingsBuilder<'_> {
             // Payload nodes keep their comment positions, but names resolve through
             // the enclosing annotation, including comments beyond a one-line stub body.
             let outer = self.shape_string_annotation.replace(annotation.range());
-            self.ensure_type_impl(
-                &mut comment.payload,
-                tparams_builder.as_deref_mut(),
-                true,
-                &mut usage.as_postponed(),
-                false,
-            );
+            self.ensure_type_impl(&mut comment.payload, true, &mut usage.as_postponed(), false);
             self.shape_string_annotation = outer;
+            self.shape_declarations
+                .comment_annotations
+                .push((comment.range, annotation.range()));
             self.shape_declarations.comment_targets.insert(
                 range,
                 BoundShapeComment {
@@ -432,7 +446,6 @@ impl BindingsBuilder<'_> {
     pub(crate) fn bind_map_int_tuples_arguments(
         &mut self,
         slice: &mut Expr,
-        mut tparams_builder: Option<&mut LegacyTParamCollector>,
         in_shape_string: bool,
         usage: &mut Usage,
     ) {
@@ -447,13 +460,7 @@ impl BindingsBuilder<'_> {
                     .expect("is_lambda_expr established that this is a lambda");
                 self.bind_lambda(lambda, usage, LambdaKind::TypeLevel);
             } else {
-                self.ensure_type_impl(
-                    argument,
-                    tparams_builder.as_deref_mut(),
-                    in_shape_string,
-                    usage,
-                    false,
-                );
+                self.ensure_type_impl(argument, in_shape_string, usage, false);
             }
         }
     }
@@ -469,7 +476,6 @@ impl BindingsBuilder<'_> {
         &mut self,
         annotation: TextRange,
         arguments: &mut ExprTuple,
-        tparams_builder: Option<&mut LegacyTParamCollector>,
         usage: &mut Usage,
     ) -> bool {
         if !self
@@ -517,7 +523,6 @@ impl BindingsBuilder<'_> {
         let outer = self.shape_string_annotation.replace(annotation);
         self.ensure_type_impl(
             &mut arguments.elts[1],
-            tparams_builder,
             true,
             &mut usage.as_postponed(),
             false,
@@ -957,7 +962,7 @@ impl BindingsBuilder<'_> {
                 == Some(SpecialExport::Flag)
         {
             self.ensure_expr(&mut subscript.value, &mut usage.as_static_value());
-            self.ensure_type_with_usage(&mut subscript.slice, None, usage);
+            self.ensure_type_with_usage(&mut subscript.slice, usage);
             return TypeParameterBound::ShapeFlag {
                 domain: Some((*subscript.slice).clone()),
                 range: subscript.range,
@@ -982,7 +987,7 @@ impl BindingsBuilder<'_> {
                 TypeParameterBound::ShapeNamedInts
             }
             _ => {
-                self.ensure_type_with_usage(bound_expr, None, usage);
+                self.ensure_type_with_usage(bound_expr, usage);
                 TypeParameterBound::Ordinary(bound_expr.clone())
             }
         }

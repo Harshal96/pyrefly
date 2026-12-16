@@ -5,14 +5,21 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::iter;
+
 use pyrefly_python::ast::Ast;
 use pyrefly_python::docstring::DocRanges;
 use pyrefly_python::module::Module;
 use pyrefly_python::module_path::ModuleStyle;
 use pyrefly_python::sys_info::SysInfo;
+use ruff_python_ast::AnyNodeRef;
 use ruff_python_ast::Expr;
+use ruff_python_ast::Identifier;
 use ruff_python_ast::ModModule;
 use ruff_python_ast::Stmt;
+use ruff_python_ast::StmtFunctionDef;
+use ruff_python_ast::name::Name;
+use ruff_python_ast::traversal::suite;
 use ruff_text_size::Ranged;
 use ruff_text_size::TextRange;
 
@@ -24,16 +31,19 @@ enum AttributeKind {
     Function,
     Class,
     Assignment,
+    /// A parameter of the function with this name.
+    Parameter(Name),
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct AttributeContext {
-    parent_classes: Vec<ruff_python_ast::name::Name>,
+    parent_classes: Vec<Name>,
     kind: AttributeKind,
 }
 
 impl AttributeContext {
-    /// Finds a module-level or class-level declaration with this exact name range.
+    /// Finds a module-level or class-level declaration with this exact name range, or a parameter
+    /// with this name range that a caller can pass by keyword to such a function.
     pub(crate) fn from_module(
         module: &Module,
         target_range: TextRange,
@@ -45,7 +55,7 @@ impl AttributeContext {
 
     fn from_body(
         body: &[Stmt],
-        parents: &mut Vec<ruff_python_ast::name::Name>,
+        parents: &mut Vec<Name>,
         target_range: TextRange,
     ) -> Option<AttributeContext> {
         for stmt in body {
@@ -59,6 +69,12 @@ impl AttributeContext {
                 }
                 Stmt::FunctionDef(function) if function.name.range == target_range => {
                     AttributeKind::Function
+                }
+                Stmt::FunctionDef(function)
+                    if keyword_parameters(function)
+                        .any(|parameter| parameter.range == target_range) =>
+                {
+                    AttributeKind::Parameter(function.name.id.clone())
                 }
                 Stmt::If(if_stmt) => {
                     if let Some(context) = Ast::if_branches(if_stmt).find_map(|(_, _, branch)| {
@@ -92,7 +108,71 @@ impl AttributeContext {
     }
 }
 
-pub(crate) fn expr_matches_name(expr: &Expr, attr_name: &ruff_python_ast::name::Name) -> bool {
+/// The first declaration of the keyword parameter `name` in the `@overload` chain that starts at
+/// the function whose name is at `function_range`. The first signatures of a chain need not
+/// declare a parameter that a later signature declares.
+pub(crate) fn overload_chain_parameter(
+    ast: &ModModule,
+    function_range: TextRange,
+    name: &Name,
+) -> Option<TextRange> {
+    let covering_nodes = Ast::locate_node(ast, function_range.start());
+    let [
+        AnyNodeRef::Identifier(_),
+        AnyNodeRef::StmtFunctionDef(function),
+        ancestors @ ..,
+    ] = covering_nodes.as_slice()
+    else {
+        return None;
+    };
+    // The nearest ancestor can be a clause, such as an `except` handler, whose statement holds the
+    // suite. `locate_node` does not list the module, which holds the top-level suite.
+    let suite = ancestors
+        .iter()
+        .copied()
+        .chain([AnyNodeRef::from(ast)])
+        .find_map(|ancestor| suite(*function, ancestor))?;
+    overload_chain(function, suite.next_siblings())
+        .find_map(|function| keyword_parameter(function, name))
+}
+
+/// The signatures of the `@overload` chain that starts with `first`, which `rest` follows in its
+/// suite: `first`, and each function with the same name that directly follows an `@overload` of
+/// the chain. This is the chain that the binder links parameters across.
+fn overload_chain<'a>(
+    first: &'a StmtFunctionDef,
+    rest: &'a [Stmt],
+) -> impl Iterator<Item = &'a StmtFunctionDef> {
+    let followers = rest.iter().map_while(|stmt| match stmt {
+        Stmt::FunctionDef(function) if function.name.id == first.name.id => Some(function),
+        _ => None,
+    });
+    let mut continues = Ast::has_overload_decorator(first);
+    iter::once(first).chain(followers.take_while(move |function| {
+        let member = continues;
+        continues = Ast::has_overload_decorator(function);
+        member
+    }))
+}
+
+/// The name range of the parameter `name` of `function`, if a caller can pass it by keyword.
+fn keyword_parameter(function: &StmtFunctionDef, name: &Name) -> Option<TextRange> {
+    keyword_parameters(function)
+        .find(|parameter| &parameter.id == name)
+        .map(|parameter| parameter.range)
+}
+
+/// The names of the parameters of `function` that a caller can pass by keyword.
+fn keyword_parameters(function: &StmtFunctionDef) -> impl Iterator<Item = &Identifier> {
+    function
+        .parameters
+        .args
+        .iter()
+        .chain(&function.parameters.kwonlyargs)
+        .map(|parameter| parameter.name())
+}
+
+pub(crate) fn expr_matches_name(expr: &Expr, attr_name: &Name) -> bool {
     match expr {
         Expr::Name(name) => &name.id == attr_name,
         _ => false,
@@ -105,7 +185,7 @@ pub(crate) fn expr_matches_name(expr: &Expr, attr_name: &ruff_python_ast::name::
 pub(crate) fn definition_from_ast(
     ast: &ModModule,
     context: &AttributeContext,
-    attr_name: &ruff_python_ast::name::Name,
+    attr_name: &Name,
     sys_info: SysInfo,
     module_style: ModuleStyle,
 ) -> Option<(TextRange, DocRanges)> {
@@ -123,9 +203,9 @@ pub(crate) fn definition_from_ast(
 /// then into the live branches of `if` statements, each of which is its own suite.
 fn definition_in_suite(
     body: &[Stmt],
-    parent_classes: &[ruff_python_ast::name::Name],
+    parent_classes: &[Name],
     context: &AttributeContext,
-    attr_name: &ruff_python_ast::name::Name,
+    attr_name: &Name,
     sys_info: SysInfo,
     module_style: ModuleStyle,
 ) -> Option<(TextRange, DocRanges)> {
@@ -141,10 +221,13 @@ fn definition_in_suite(
             ),
             _ => None,
         }),
-        None => match context.kind {
+        None => match &context.kind {
             AttributeKind::Function => definition_from_function(body, attr_name),
             AttributeKind::Class => definition_from_class(body, attr_name),
             AttributeKind::Assignment => definition_from_assignment(body, attr_name),
+            AttributeKind::Parameter(function_name) => {
+                definition_from_parameter(body, function_name, attr_name)
+            }
         },
     };
     direct.or_else(|| {
@@ -172,10 +255,7 @@ fn definition_in_suite(
     })
 }
 
-fn definition_from_function(
-    body: &[Stmt],
-    attr_name: &ruff_python_ast::name::Name,
-) -> Option<(TextRange, DocRanges)> {
+fn definition_from_function(body: &[Stmt], attr_name: &Name) -> Option<(TextRange, DocRanges)> {
     for stmt in body {
         if let Stmt::FunctionDef(func_def) = stmt
             && &func_def.name.id == attr_name
@@ -186,10 +266,28 @@ fn definition_from_function(
     None
 }
 
-fn definition_from_class(
+/// The first declaration of the parameter in the `@overload` chain that starts at the first function
+/// named `function_name`, as the binder links the parameters of a chain to it.
+fn definition_from_parameter(
     body: &[Stmt],
-    attr_name: &ruff_python_ast::name::Name,
+    function_name: &Name,
+    attr_name: &Name,
 ) -> Option<(TextRange, DocRanges)> {
+    let (index, function) = body
+        .iter()
+        .enumerate()
+        .find_map(|(index, stmt)| match stmt {
+            Stmt::FunctionDef(function) if &function.name.id == function_name => {
+                Some((index, function))
+            }
+            _ => None,
+        })?;
+    let range = overload_chain(function, &body[index + 1..])
+        .find_map(|function| keyword_parameter(function, attr_name))?;
+    Some((range, DocRanges::default()))
+}
+
+fn definition_from_class(body: &[Stmt], attr_name: &Name) -> Option<(TextRange, DocRanges)> {
     for stmt in body {
         if let Stmt::ClassDef(class_def) = stmt
             && &class_def.name.id == attr_name
@@ -200,10 +298,7 @@ fn definition_from_class(
     None
 }
 
-fn definition_from_assignment(
-    body: &[Stmt],
-    attr_name: &ruff_python_ast::name::Name,
-) -> Option<(TextRange, DocRanges)> {
+fn definition_from_assignment(body: &[Stmt], attr_name: &Name) -> Option<(TextRange, DocRanges)> {
     for (idx, stmt) in body.iter().enumerate() {
         let (matches, def_range) = match stmt {
             Stmt::Assign(assign) => {
@@ -240,7 +335,6 @@ mod tests {
     use pyrefly_python::module_name::ModuleName;
     use pyrefly_python::module_path::ModulePath;
     use ruff_python_ast::PySourceType;
-    use ruff_python_ast::name::Name;
 
     use super::*;
 

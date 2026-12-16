@@ -29,7 +29,6 @@ use ruff_python_ast::Expr;
 use ruff_python_ast::ExprDict;
 use ruff_python_ast::ExprList;
 use ruff_python_ast::ExprName;
-use ruff_python_ast::ExprSubscript;
 use ruff_python_ast::ExprTuple;
 use ruff_python_ast::Identifier;
 use ruff_python_ast::Keyword;
@@ -81,11 +80,11 @@ use crate::binding::binding::KeyClassSynthesizedFields;
 use crate::binding::binding::KeyExpect;
 use crate::binding::binding::KeyTParams;
 use crate::binding::binding::KeyVariance;
+use crate::binding::binding::LegacyTypeParamsSignature;
 use crate::binding::binding::MethodSelfKind;
 use crate::binding::bindings::BindingsBuilder;
 use crate::binding::bindings::CurrentIdx;
 use crate::binding::bindings::InitializedInClass;
-use crate::binding::bindings::LegacyTParamCollector;
 use crate::binding::django::collect_django_queryset_only;
 use crate::binding::expr::Evaluation;
 use crate::binding::expr::StaticUsage;
@@ -93,6 +92,7 @@ use crate::binding::expr::Usage;
 use crate::binding::function::constructor_helper_attributes;
 use crate::binding::metadata::ClassMetadata;
 use crate::binding::pydantic::PydanticConfigDict;
+use crate::binding::raises::Op;
 use crate::binding::scope::ClassIndices;
 use crate::binding::scope::FlowStyle;
 use crate::binding::scope::Scope;
@@ -100,6 +100,7 @@ use crate::binding::shape_type::ShapeDeclarationOwner;
 use crate::export::deprecation::parse_deprecation;
 use crate::export::doc_ranges::class_doc_ranges;
 use crate::export::doc_ranges::function_doc_ranges;
+use crate::export::doc_ranges::visit_trailing_attribute_docstrings;
 use crate::export::doc_ranges::visit_trailing_docstring;
 use crate::export::special::SpecialExport;
 
@@ -299,27 +300,29 @@ impl<'a> BindingsBuilder<'a> {
         let decorators =
             self.ensure_and_bind_decorators(mem::take(&mut x.decorator_list), class_object.usage());
 
-        self.scopes.push(Scope::annotation(x.range, true));
+        // Python evaluates the bases and keywords of a class without type parameters in the scope
+        // around it, so they are bound before the annotation scope is entered, as the expressions
+        // of a statement there are. Those of a class with type parameters are evaluated in the
+        // annotation scope, where the type parameters are bound.
+        let is_generic = x.type_params.is_some();
+        if is_generic {
+            self.scopes.push(Scope::annotation(x.range));
+        }
 
-        let scoped_type_param_names = x
-            .type_params
-            .as_mut()
-            .map(|tp| {
-                let owner = parent.owner_path(&self.module_info, x.name.id.as_str());
-                self.type_params(
-                    tp,
-                    TParamOwner::Class(class_indices.def_index),
-                    x.name.range,
-                    owner,
-                )
-            })
-            .unwrap_or_default();
-        // The bases are evaluated in the annotation scope, where the type parameters are bound.
+        if let Some(tp) = x.type_params.as_mut() {
+            let owner = parent.owner_path(&self.module_info, x.name.id.as_str());
+            self.type_params(
+                tp,
+                TParamOwner::Class(class_indices.def_index),
+                x.name.range,
+                owner,
+            );
+        }
         let synthesized_base_classes = self.prescan_synthesized_bases(&mut x, parent);
-        let mut legacy = LegacyTParamCollector::new(
-            x.type_params.is_some(),
-            QuantifiedAnchor::Class(class_indices.def_index),
-        );
+        // Only a subscripted base, a base with a shape comment, or the `extra_items` keyword can
+        // use a type variable.
+        let mut may_have_legacy_tparams = false;
+        let bases_range = x.arguments.as_ref().map(|arguments| arguments.range);
         let bases = x.bases().map(|base| {
             let mut base = base.clone();
             if self.shape_comments.annotations.contains_key(&base.range())
@@ -371,33 +374,14 @@ impl<'a> BindingsBuilder<'a> {
                 .get(&base.range())
                 .and_then(|comments| comments.first())
                 .map(|comment| comment.range);
-            // If it's really obvious this can't be a legacy type var then don't even record it.
-            let legacy = match &base {
-                // A comment can introduce type variables even when its written base is bare.
-                _ if base_comment_range.is_some() => Some(&mut legacy),
-                Expr::Subscript(ExprSubscript { value, slice, .. }) => {
-                    // Syntactically, this may be a legacy type var.
-                    if matches!(&**slice, Expr::Name(x) if scoped_type_param_names.contains(&x.id))
-                        && !matches!(
-                            self.as_special_export(value),
-                            Some(SpecialExport::Generic | SpecialExport::Protocol)
-                        )
-                    {
-                        // This definitely isn't a legacy type var: it's a reference to a scoped
-                        // type var. Note that even if there exists a legacy type var with the same
-                        // name, the scoped type var shadows it.
-                        None
-                    } else {
-                        Some(&mut legacy)
-                    }
-                }
-                _ => None,
-            };
-            self.ensure_type_with_usage(
-                &mut base,
-                legacy,
-                &mut Usage::Static(StaticUsage::Value, Evaluation::Eager),
-            );
+            may_have_legacy_tparams |=
+                base_comment_range.is_some() || matches!(base, Expr::Subscript(_));
+            self.with_evaluated_types(|this| {
+                this.ensure_type_with_usage(
+                    &mut base,
+                    &mut Usage::Static(StaticUsage::Value, Evaluation::Eager),
+                )
+            });
 
             if let Some(comment_range) = base_comment_range {
                 self.shape_declarations
@@ -459,12 +443,22 @@ impl<'a> BindingsBuilder<'a> {
                     .is_some_and(|name| name.id == "extra_items")
                 {
                     // TypedDict's `extra_items` keyword is a type expression.
-                    self.ensure_type(&mut keyword.value, Some(&mut legacy), Evaluation::Eager);
+                    may_have_legacy_tparams = true;
+                    self.with_evaluated_types(|this| {
+                        this.ensure_type(&mut keyword.value, Evaluation::Eager)
+                    });
                 } else {
                     self.ensure_expr(&mut keyword.value, class_object.usage());
                 }
                 keywords.push(keyword.clone());
             });
+        }
+        // Once its bases and keywords are evaluated, a class statement runs its body and calls its
+        // metaclass, either of which may raise before the class's name is bound. The body runs in
+        // the state here, since it stores its names in a namespace of its own.
+        self.scopes.raise_point(Op::MetaclassCall);
+        if !is_generic {
+            self.scopes.push(Scope::annotation(x.range));
         }
         let bases: Arc<[BaseClass]> = Arc::from(bases.into_boxed_slice());
 
@@ -488,7 +482,6 @@ impl<'a> BindingsBuilder<'a> {
                 class_idx: class_indices.class_idx,
             },
         );
-        self.add_name_definitions(&legacy);
 
         self.scopes.push(Scope::class_body(
             x.range,
@@ -498,16 +491,36 @@ impl<'a> BindingsBuilder<'a> {
             doc_ranges.docstring(),
         ));
         let previous_tracking = self.begin_classmethod_receivers(&body);
-        // Record the class body range for solve-time `typing.Self` resolution.
-        // We use the body extent (first..last stmt) — not `x.range` — so
-        // bases, decorators, and type params (which are evaluated in the
-        // enclosing scope) fall outside this entry. Self in class parameter defaults
-        // therefore uses an enclosing class context, not the class being declared.
-        if let (Some(first), Some(last)) = (body.first(), body.last()) {
-            let body_range = first.range().cover(last.range());
-            self.class_scopes
-                .push((body_range, class_indices.class_idx));
+        // Solving resolves `typing.Self` and legacy type parameters in the body from this entry.
+        // The bases, decorators and type parameters lie outside the body, so `Self` in them
+        // refers to an enclosing class, and a type variable in them to an enclosing definition.
+        let legacy_tparams = may_have_legacy_tparams.then(|| {
+            self.bind_legacy_type_params(
+                &x.name,
+                QuantifiedAnchor::Class(class_indices.def_index),
+                x.type_params.is_some(),
+                LegacyTypeParamsSignature::Class {
+                    bases: class_indices.base_type_idx,
+                    metadata: class_indices.metadata_idx,
+                },
+            )
+        });
+        if let Some(legacy_tparams) = legacy_tparams
+            && let Some(bases_range) = bases_range
+        {
+            self.record_signature_scope(bases_range, legacy_tparams, false);
         }
+        if let Some(first) = body.first() {
+            self.class_headers.push((
+                TextRange::new(x.name.range.end(), first.range().start()),
+                class_indices.def_index,
+            ));
+        }
+        self.record_body_scope(
+            &body,
+            Some((class_indices.class_idx, class_indices.def_index)),
+            legacy_tparams,
+        );
         let django_queryset_only = collect_django_queryset_only(&body);
         self.init_static_scope(&body, false);
         self.stmts(
@@ -670,6 +683,10 @@ impl<'a> BindingsBuilder<'a> {
         }
         self.record_django_relation_class(class_indices.class_idx, django_relation_fields);
 
+        // The decorators are applied once the class is created, before its name is bound.
+        if !decorators.is_empty() {
+            self.scopes.raise_point(Op::Decorator);
+        }
         self.bind_current_as(
             &x.name,
             class_object,
@@ -692,8 +709,7 @@ impl<'a> BindingsBuilder<'a> {
         // parameter list, it has a shape declaration, or it names a possible legacy type variable
         // in a generic base. The type parameters themselves are always computed by its
         // `KeyTParams`, so that solving the class needs none of them.
-        let legacy_tparams = legacy.lookup_keys();
-        let has_tparams = !legacy_tparams.is_empty()
+        let has_tparams = legacy_tparams.is_some()
             || x.type_params.is_some()
             || self.shape_declarations.declared_by(x.name.range).is_some();
         if has_tparams {
@@ -702,15 +718,8 @@ impl<'a> BindingsBuilder<'a> {
                 BindingTParams {
                     name: x.name.clone(),
                     scoped_type_params: mem::take(&mut x.type_params),
-                    generic_bases: bases
-                        .iter()
-                        .filter_map(|base| match base {
-                            BaseClass::Generic(x) => Some(x),
-                            _ => None,
-                        })
-                        .cloned()
-                        .collect::<Box<[BaseClassGeneric]>>(),
-                    legacy_tparams: legacy_tparams.into_boxed_slice(),
+                    bases: class_indices.base_type_idx,
+                    legacy_tparams,
                 },
             );
         }
@@ -730,6 +739,7 @@ impl<'a> BindingsBuilder<'a> {
                 has_protocol_base,
                 deprecation,
                 !decorators.is_empty(),
+                self.scopes.has_overlay_import(&x.name.id),
             ),
             fields: ClassFields::new(fields),
         };
@@ -795,6 +805,10 @@ impl<'a> BindingsBuilder<'a> {
                     // while its documentation belongs to the implementation.
                     field_docstrings.insert(first_range, doc_ranges);
                 }
+                // A field defined in a method is keyed by its first assignment there.
+                visit_trailing_attribute_docstrings(&func_def.body, |attr, docstring| {
+                    field_docstrings.insert(attr.range, DocRanges::of_docstring(Some(docstring)));
+                });
             } else if let Stmt::ClassDef(class_def) = stmt {
                 let doc_ranges = class_doc_ranges(class_def);
                 if !doc_ranges.is_empty() {
@@ -1014,7 +1028,7 @@ impl<'a> BindingsBuilder<'a> {
                 Expr::Tuple(ExprTuple { elts, .. }) => match elts.as_mut_slice() {
                     [Expr::StringLiteral(k), v] => {
                         if ensure_unmatched {
-                            self.ensure_type(v, None, Evaluation::Eager);
+                            self.ensure_type(v, Evaluation::Eager);
                         }
                         fields.push((k.value.to_string(), k.range(), Some(v.clone())));
                         None
@@ -1027,7 +1041,7 @@ impl<'a> BindingsBuilder<'a> {
                         match value {
                             Some(value) => {
                                 if ensure_unmatched {
-                                    self.ensure_type(v, None, Evaluation::Eager);
+                                    self.ensure_type(v, Evaluation::Eager);
                                 }
                                 fields.push((value, n.range(), Some(v.clone())));
                                 None
@@ -1285,6 +1299,7 @@ impl<'a> BindingsBuilder<'a> {
                 false,
                 None,
                 false,
+                self.scopes.has_overlay_import(&class_name.id),
             ),
             fields: ClassFields::new(fields),
         };
@@ -1629,7 +1644,7 @@ impl<'a> BindingsBuilder<'a> {
         self.ensure_expr(func, class_object.usage());
         self.ensure_expr(new_type_name, class_object.usage());
         self.check_functional_definition_name(&name.id, new_type_name, ErrorKind::InvalidArgument);
-        self.ensure_type(base, None, Evaluation::Eager);
+        self.ensure_type(base, Evaluation::Eager);
         // NewType accepts exactly two positional arguments and no keywords.
         for kw in keywords {
             self.ensure_expr(&mut kw.value, class_object.usage());
@@ -1683,7 +1698,7 @@ impl<'a> BindingsBuilder<'a> {
                         if let Some(key) = &mut item.key {
                             self.ensure_expr(key, class_object.usage());
                         }
-                        self.ensure_type(&mut item.value, None, Evaluation::Eager);
+                        self.ensure_type(&mut item.value, Evaluation::Eager);
                         match (&item.key, &item.value) {
                             (Some(Expr::StringLiteral(k)), v) => {
                                 Some((k.value.to_string(), k.range(), Some(v.clone()), None))

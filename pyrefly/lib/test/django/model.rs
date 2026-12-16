@@ -507,6 +507,63 @@ def dynamic(queryset_class: type[models.QuerySet[Any]]) -> None:
     assert_type(manager.count(), int)
 
 standalone = models.Manager.from_queryset(Q)()
-standalone.active()
+assert_type(standalone.active(), Q[Any])
+assert_type(standalone.first_active(), Any)
+"#,
+);
+
+django_testcase!(
+    test_manager_from_queryset_twice,
+    r#"
+from typing import assert_type
+from django.db import models
+
+class BookQuerySet(models.QuerySet["Book"]):
+    def published(self) -> "BookQuerySet":
+        return self
+
+class OtherQuerySet(models.QuerySet["Book"]):
+    def other(self) -> int:
+        return 1
+
+class SubclassedManager(models.Manager.from_queryset(BookQuerySet)): ...
+
+class Book(models.Model):
+    objects = SubclassedManager.from_queryset(OtherQuerySet)()
+
+assert_type(Book.objects.other(), int)
+assert_type(Book.objects.all(), OtherQuerySet)
+# At runtime, the inherited `published` method calls `OtherQuerySet.published`, which is missing.
+Book.objects.published()  # E: Object of class `SubclassedManager` has no attribute `published`
+"#,
+);
+
+django_testcase!(
+    test_manager_from_queryset_subclass_instance,
+    r#"
+from typing import assert_type
+from django.db import models
+
+class BookQuerySet(models.QuerySet["Book"]):
+    def published(self) -> "BookQuerySet":
+        return self
+
+class BookManager(models.Manager.from_queryset(BookQuerySet)):
+    def recent(self) -> BookQuerySet:
+        return self.published()
+
+    def visible(self) -> BookQuerySet:
+        return self.get_queryset().published()
+
+class Book(models.Model):
+    objects = BookManager()
+
+def f(manager: BookManager) -> None:
+    assert_type(manager.published(), BookQuerySet)
+
+assert_type(BookManager().published(), BookQuerySet)
+assert_type(BookManager().all(), BookQuerySet)
+assert_type(BookManager().db_manager(), BookManager)
+BookManager().delete()  # E: Object of class `BookManager` has no attribute `delete`
 "#,
 );

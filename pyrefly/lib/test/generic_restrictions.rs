@@ -9,6 +9,56 @@ use crate::test::util::TestEnv;
 use crate::testcase;
 
 testcase!(
+    test_contravariant_class_respects_typevar_restrictions,
+    r#"
+from typing import Generic, TypeVar, assert_type
+
+T_contra = TypeVar("T_contra", contravariant=True)
+class Consumer(Generic[T_contra]):
+    def consume(self, value: T_contra) -> None: ...
+
+def bounded[T: int](consumer: Consumer[T]) -> T: ...
+assert_type(bounded(Consumer[bool]()), bool)
+bounded(Consumer[str]())  # E: `str` is not assignable to upper bound `int` of type variable `T`
+
+def union_bound[T: int | bytes](consumer: Consumer[T]) -> T: ...
+assert_type(union_bound(Consumer[bool]()), bool)
+assert_type(union_bound(Consumer[bytes]()), bytes)
+union_bound(Consumer[str]())  # E: `str` is not assignable to upper bound `bytes | int` of type variable `T`
+
+def constrained[T: (int, bytes)](consumer: Consumer[T]) -> T: ...
+assert_type(constrained(Consumer[int]()), int)
+assert_type(constrained(Consumer[bytes]()), bytes)
+constrained(Consumer[str]())  # E: `str` is not assignable to any of constraints `int`, `bytes` of type variable `T`
+
+def optional[T: int](consumer: Consumer[T] | None) -> T: ...
+assert_type(optional(Consumer[int]()), int)
+optional(Consumer[str]())  # E: Argument `Consumer[str]` is not assignable to parameter `consumer`
+    "#,
+);
+
+testcase!(
+    test_contravariant_class_union_respects_typevar_bound,
+    r#"
+from typing import Any, Generic, TypeVar, assert_type
+
+T_contra = TypeVar("T_contra", contravariant=True)
+U_contra = TypeVar("U_contra", contravariant=True)
+class Consumer(Generic[T_contra, U_contra]):
+    def consume(self, first: T_contra, second: U_contra) -> None: ...
+
+def infer[T: int](consumer: Consumer[T, int] | Consumer[Any, T]) -> T: ...
+assert_type(infer(Consumer[str, int]()), int)
+assert_type(infer(Consumer[str, bool]()), bool)
+infer(Consumer[str, bytes]())  # E: `str` is not assignable to upper bound `int` of type variable `T`
+
+def infer_reversed[T: int](consumer: Consumer[Any, T] | Consumer[T, int]) -> T: ...
+# The first alternative violates T's bound; the second infers T from the second argument.
+assert_type(infer_reversed(Consumer[str, int]()), int)
+    "#,
+);
+
+testcase!(
     test_specialization_identifies_call_parameter,
     r#"
 def bounded[T: int](first: T, second: T) -> None: ...
@@ -18,6 +68,16 @@ bounded(1, "bad second")  # E: While checking parameter `second`: `str` is not a
 bounded(1, *("bad second",))  # E: While checking parameter `second`: `str` is not assignable to upper bound `int` of type variable `T`
 bounded(*("bad first", 1))  # E: `str` is not assignable to upper bound `int` of type variable `T`
 constrained(1.5)  # E: While checking parameter `value`: `float` is not assignable to any of constraints `int`, `str` of type variable `T`
+"#,
+);
+
+testcase!(
+    test_generic_function_assignment_explains_bound_violation,
+    r#"
+from typing import Callable
+
+def bounded[T: int](x: T) -> T: ...
+f: Callable[[str], str] = bounded  # E: `[T: int](x: T) -> T` is not assignable to `(str) -> str`\n  `str` is not assignable to upper bound `int` of type variable `T`
 "#,
 );
 

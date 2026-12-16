@@ -10,16 +10,18 @@
 //!
 //! Each case builds a synthetic Python snippet that stresses one part of the
 //! checker (enum member resolution, enum value access, exhaustiveness, protocol
-//! structural matching, narrowing, gradual-typing calls, type-variable joins,
-//! inferred typed dicts, unions of typed dicts, overload resolution, nested generic
+//! structural matching, type-parameter defaults, narrowing, gradual-typing calls,
+//! type-variable joins, inferred typed dicts, unions of typed dicts, overload
+//! resolution, nested generic
 //! construction, the
 //! Polars/pandas schema-tracking dispatch chain run against non-DataFrame receivers,
-//! and comment-heavy source)
+//! comment-heavy source, a cycle of inferred return types, and a module that
+//! mixes common patterns)
 //! and times a single in-memory check of it. `SHARED_STATE`
 //! pre-initializes the stdlib once, so only the snippet's check is measured, and
-//! each case asserts its expected error count up front so a scenario that stops
-//! exercising the intended path fails loudly instead of silently measuring
-//! nothing.
+//! each case asserts its expected error count before it is measured, so a scenario
+//! that stops exercising the intended path fails loudly instead of silently
+//! measuring nothing.
 //!
 //! Build mode matters: must be optimized. Buck requires `@fbcode//mode/opt`
 //! (or `opt-clang-thinlto` for final numbers); Cargo `cargo bench` builds the
@@ -37,6 +39,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
+use criterion::Bencher;
 use criterion::Criterion;
 use criterion::criterion_group;
 use criterion::criterion_main;
@@ -303,9 +306,50 @@ fn typed_dict_union(members: usize, body: &str) -> String {
     )
 }
 
+/// A generic class whose six legacy type parameters all have defaults, two of which name other
+/// parameters, two aliases that specialize it with some arguments left to their defaults, and
+/// `functions` functions with parameters of types built from the aliases. With `errors`, each
+/// function assigns six values, of the class and of standard library classes with defaulted
+/// parameters, to `int`, so every error displays types whose trailing arguments equal their
+/// defaults. Otherwise each function passes its parameters to eight functions that take
+/// protocols, which compares and hashes the types.
+fn defaulted_type_params(functions: usize, errors: bool) -> String {
+    let header = "from collections.abc import AsyncGenerator, Collection, Generator, Iterable, Mapping, Sized\n\
+         from contextlib import AbstractContextManager\n\
+         from typing import Generic, TypeVar\n\
+         A = TypeVar(\"A\", default=int)\n\
+         B = TypeVar(\"B\", default=str)\n\
+         C = TypeVar(\"C\", default=bytes)\n\
+         D = TypeVar(\"D\", default=list[A])\n\
+         E = TypeVar(\"E\", default=dict[B, C])\n\
+         F = TypeVar(\"F\", default=None)\n\
+         class Foo(Generic[A, B, C, D, E, F]): ...\n\
+         Bar = Foo[int]\n\
+         Baz = Foo[Foo[int]]\n\
+         def gen() -> Generator[int, None, None]: ...\n\
+         def agen() -> AsyncGenerator[str, None]: ...\n\
+         def cm() -> AbstractContextManager[bytes]: ...\n\
+         def items(x: Iterable[Bar]) -> None: ...\n\
+         def table(x: Mapping[str, Bar]) -> None: ...\n\
+         def size(x: Sized) -> None: ...\n\
+         def coll(x: Collection[Baz]) -> None: ...\n";
+    let body = if errors {
+        "    x: int = a\n    x = b\n    x = c\n    x = gen()\n    x = agen()\n    x = cm()\n"
+    } else {
+        "    items(a)\n    items(b.values())\n    items(d)\n    table(b)\n    size(a)\n    size(b)\n    size(c)\n    coll(c)\n"
+    };
+    let functions = joined(functions, "", |i| {
+        format!(
+            "def f{i}(a: list[Bar], b: dict[str, Bar], c: set[Baz], d: tuple[Bar, ...]) -> None:\n{body}"
+        )
+    });
+    format!("{header}{functions}")
+}
+
 /// `overloads` `@overload` signatures, each with a distinct parameter type, plus
 /// `calls` calls that rotate through matching argument literals so every branch
-/// is resolved. Exercises overload dispatch; no errors.
+/// is resolved. Exercises overload dispatch; one error, because the `bool` signature is shadowed
+/// by the `int` signature.
 fn overload_resolution(overloads: usize, calls: usize) -> String {
     const TYPES: [&str; 10] = [
         "int",
@@ -478,10 +522,77 @@ fn pandas_method_calls(count: usize) -> String {
     )
 }
 
-/// Type-check `source` once to assert it produces `expected_errors`, then
-/// register a criterion benchmark that repeats the check. The up-front assertion
-/// guards against a scenario silently drifting to a different error count (and
-/// therefore measuring something other than intended).
+/// `count` functions without return annotations, each returning a call to the next and the last
+/// returning a call to the first. Their return types form one cycle that the solver resolves
+/// together, so most of the check goes to tracking which calculations are in progress; no errors.
+fn return_inference_cycle(count: usize) -> String {
+    joined(count, "\n", |i| {
+        format!("def f{i}(x):\n    return f{}(x)", (i + 1) % count)
+    })
+}
+
+/// `count` functions in the style of a numeric library, each mixing patterns that ordinary code
+/// combines: ordering comparisons of attributes and subscripts, one of which guards an
+/// initialization, dict and set literals with literal keys, calls to an overloaded function, a
+/// generic class whose legacy type parameters have defaults, and a call into a cycle of functions
+/// without return annotations. Each function makes two bad assignments whose errors display that
+/// class, so `2 * count` errors.
+fn numeric_library_module(count: usize) -> String {
+    let functions = joined(count, "\n", |i| {
+        let keys = joined(8, ", ", |j| format!("\"k{i}_{j}\": {j}"));
+        format!(
+            r#"
+def norm{i}(a, depth):
+    return norm{next}(a, depth) if depth else a
+
+def clip{i}(a: Array, b: Array[int], c: Array) -> float:
+    if a.lo < a.hi and a.data[0] <= a.data[1]:
+        lo = a.lo
+    elif b.lo >= b.hi or a[0] > b[1] > {i}:
+        lo = b.hi
+    else:
+        lo = scale(a.lo, 2.0)
+    if lo < {i}:
+        result = scale(a, lo)
+    table = {{{keys}, {i}: "n", ({i}, "t"): None}}
+    names = {{"lo", "hi", "name{i}", {i}}}
+    wrong: Array[str] = scale(b, 2.0)
+    other: Array[bytes] = c
+    if lo < {i}:
+        return result.hi
+    return norm{i}(lo, {i})
+"#,
+            next = (i + 1) % count
+        )
+    });
+    format!(
+        r#"
+from typing import Generic, TypeVar, overload
+
+T = TypeVar("T", default=float)
+S = TypeVar("S", default=T)
+
+class Array(Generic[T, S]):
+    lo: float
+    hi: float
+    data: list[float]
+    def __getitem__(self, i: int) -> float: ...
+
+@overload
+def scale(x: int, f: int) -> int: ...
+@overload
+def scale(x: float, f: float) -> float: ...
+@overload
+def scale(x: Array[T, S], f: float) -> Array[T, S]: ...
+def scale(x, f): return x
+{functions}"#
+    )
+}
+
+/// Register a criterion benchmark that repeats a check of `source`, after asserting
+/// once that the check produces `expected_errors`. The assertion guards against a
+/// scenario silently drifting to a different error count (and therefore measuring
+/// something other than intended).
 fn measure(c: &mut Criterion, name: &str, source: String, expected_errors: usize) {
     measure_module(c, name, source, expected_errors, "bench", BENCH_FILE);
 }
@@ -495,12 +606,34 @@ fn measure_module(
     path: &str,
 ) {
     let code = Arc::new(FileContents::from_source(source));
-    assert_eq!(
-        check_module(code.dupe(), module, path),
-        expected_errors,
-        "benchmark `{name}` produced an unexpected error count"
+    c.bench_function(
+        name,
+        checked(
+            || {
+                assert_eq!(
+                    check_module(code.dupe(), module, path),
+                    expected_errors,
+                    "benchmark `{name}` produced an unexpected error count"
+                )
+            },
+            || check_module(code.dupe(), module, path),
+        ),
     );
-    c.bench_function(name, |b| b.iter(|| check_module(code.dupe(), module, path)));
+}
+
+/// Run `check` on the benchmark's first run, then measure `routine`.
+///
+/// CodSpeed runs each benchmark in its own copy of this process, and every copy
+/// registers every benchmark, so a check made when a benchmark is registered would
+/// run once for every benchmark in the suite.
+fn checked<O>(check: impl FnOnce(), mut routine: impl FnMut() -> O) -> impl FnMut(&mut Bencher) {
+    let mut check = Some(check);
+    move |b| {
+        if let Some(check) = check.take() {
+            check();
+        }
+        b.iter(&mut routine);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -557,10 +690,13 @@ fn attribute_initialization(c: &mut Criterion) {
             }
             let name = format!("{}_{attributes}_attributes_{joins}_joins", shape.name());
             let code = Arc::new(FileContents::from_source(source));
-            assert_eq!(check_module(code.dupe(), "bench", BENCH_FILE), 0, "{name}");
-            group.bench_function(name, |b| {
-                b.iter(|| check_module(code.dupe(), "bench", BENCH_FILE))
-            });
+            group.bench_function(
+                &name,
+                checked(
+                    || assert_eq!(check_module(code.dupe(), "bench", BENCH_FILE), 0, "{name}"),
+                    || check_module(code.dupe(), "bench", BENCH_FILE),
+                ),
+            );
         }
     }
     group.finish();
@@ -611,10 +747,194 @@ fn guarded_initialization(c: &mut Criterion) {
         ),
     ] {
         let code = Arc::new(FileContents::from_source(source));
-        assert_eq!(check_module(code.dupe(), "bench", BENCH_FILE), 0, "{name}");
-        group.bench_function(name, |b| {
-            b.iter(|| check_module(code.dupe(), "bench", BENCH_FILE))
-        });
+        group.bench_function(
+            name,
+            checked(
+                || assert_eq!(check_module(code.dupe(), "bench", BENCH_FILE), 0, "{name}"),
+                || check_module(code.dupe(), "bench", BENCH_FILE),
+            ),
+        );
+    }
+    group.finish();
+}
+
+/// `functions` functions, each with `depth` nested `for` loops around `calls` calls in the
+/// innermost loop. With `errors`, every call passes an argument of the wrong type.
+fn nested_loops_with_calls(functions: usize, depth: usize, calls: usize, errors: bool) -> String {
+    let argument = if errors { "\"\"" } else { "0" };
+    let indent = "    ".repeat(depth + 1);
+    let body = joined(calls, "\n", |_| format!("{indent}use({argument})"));
+    let loops = joined(depth, "\n", |d| {
+        format!("{}for _ in items:", "    ".repeat(d + 1))
+    });
+    let functions = joined(functions, "\n", |f| {
+        format!("def f{f}(items: list[int]) -> None:\n{loops}\n{body}\n")
+    });
+    format!("def use(x: int) -> None: ...\n\n{functions}")
+}
+
+/// Finding the names that a loop mentions and binds must not get slower per loop as loops nest.
+fn nested_loops(c: &mut Criterion) {
+    let mut group = c.benchmark_group("nested_loops");
+    for depth in [1, 10, 40] {
+        for errors in [false, true] {
+            let name = format!("depth_{depth}{}", if errors { "_erroring" } else { "" });
+            let expected = if errors { 90 * 140 } else { 0 };
+            let code = Arc::new(FileContents::from_source(nested_loops_with_calls(
+                90, depth, 140, errors,
+            )));
+            group.bench_function(
+                &name,
+                checked(
+                    || {
+                        assert_eq!(
+                            check_module(code.dupe(), "bench", BENCH_FILE),
+                            expected,
+                            "{name}"
+                        )
+                    },
+                    || check_module(code.dupe(), "bench", BENCH_FILE),
+                ),
+            );
+        }
+    }
+    group.finish();
+}
+
+/// A function whose `try` body reads an attribute, which may raise, and then makes `writes`
+/// assignments, each followed by a call, with an `except` clause or a `finally` body that reads the
+/// last name. With `errors`, every call passes an argument of the wrong type.
+fn try_with_attribute_read(writes: usize, finally: bool, errors: bool) -> String {
+    let argument = if errors { "\"\"" } else { "" };
+    let body = joined(writes, "\n", |i| {
+        format!("        a{i} = {i}\n        g({argument})")
+    });
+    let clause = if finally {
+        "finally:"
+    } else {
+        "except Exception:"
+    };
+    let last = writes - 1;
+    format!(
+        "class Box:\n    value: int\n\ndef g(x: int = 0) -> None: ...\ndef use(x: int) -> None: ...\n\n\
+         def f(box: Box) -> None:\n    try:\n        box.value\n{body}\n    {clause}\n        use(a{last})\n"
+    )
+}
+
+/// Joining the states where a `try` statement may raise must take time linear in its raise points
+/// when one of them may raise only if an attribute is missing.
+fn try_join(c: &mut Criterion) {
+    let mut group = c.benchmark_group("try_join");
+    for writes in [1200, 2400, 4800] {
+        for finally in [false, true] {
+            for errors in [false, true] {
+                let name = format!(
+                    "{}_{writes}{}",
+                    if finally { "finally" } else { "except" },
+                    if errors { "_erroring" } else { "" }
+                );
+                // The clause's read of the last name, which the body may not have bound yet, and
+                // each erroring call.
+                let expected = 1 + if errors { writes } else { 0 };
+                let code = Arc::new(FileContents::from_source(try_with_attribute_read(
+                    writes, finally, errors,
+                )));
+                group.bench_function(
+                    &name,
+                    checked(
+                        || {
+                            assert_eq!(
+                                check_module(code.dupe(), "bench", BENCH_FILE),
+                                expected,
+                                "{name}"
+                            )
+                        },
+                        || check_module(code.dupe(), "bench", BENCH_FILE),
+                    ),
+                );
+            }
+        }
+    }
+    group.finish();
+}
+
+/// The statements that `overwrites_with_calls` puts the writes in.
+#[derive(Clone, Copy)]
+enum RaisingStatement {
+    TryExcept,
+    TryFinally,
+    With,
+}
+
+impl RaisingStatement {
+    fn name(self) -> &'static str {
+        match self {
+            Self::TryExcept => "except",
+            Self::TryFinally => "finally",
+            Self::With => "with",
+        }
+    }
+}
+
+/// A function whose `try` body, or whose `with` body under a manager that does not suppress, binds
+/// `writes` names and then assigns one name `writes` times, each followed by a call, with an
+/// `except` clause or a `finally` body that reads that name, or a read of it after the `with`
+/// statement. With `errors`, every call passes an argument of the wrong type.
+fn overwrites_with_calls(writes: usize, statement: RaisingStatement, errors: bool) -> String {
+    let argument = if errors { "\"\"" } else { "" };
+    let names = joined(writes, "\n", |i| format!("        a{i} = {i}"));
+    let overwrites = joined(writes, "\n", |i| {
+        format!("        x = {i}\n        g({argument})")
+    });
+    let (header, after) = match statement {
+        RaisingStatement::TryExcept => ("try:", "    except Exception:\n        use(x)"),
+        RaisingStatement::TryFinally => ("try:", "    finally:\n        use(x)"),
+        RaisingStatement::With => ("with Plain():", "    use(x)"),
+    };
+    format!(
+        "class Plain:\n    def __enter__(self) -> None: ...\n    def __exit__(self, *args: object) -> None: ...\n\n\
+         def g(x: int = 0) -> None: ...\ndef use(x: int) -> None: ...\n\n\
+         def f() -> None:\n    {header}\n{names}\n{overwrites}\n{after}\n"
+    )
+}
+
+/// Joining the states where a `try` or `with` statement may raise must take time linear in its
+/// raise points when a name has a value of its own at each of them.
+fn repeated_overwrites(c: &mut Criterion) {
+    let mut group = c.benchmark_group("repeated_overwrites");
+    group.sample_size(10);
+    for writes in [1200, 4800, 19200] {
+        for statement in [
+            RaisingStatement::TryExcept,
+            RaisingStatement::TryFinally,
+            RaisingStatement::With,
+        ] {
+            for errors in [false, true] {
+                let name = format!(
+                    "{}_{writes}{}",
+                    statement.name(),
+                    if errors { "_erroring" } else { "" }
+                );
+                // Each erroring call.
+                let expected = if errors { writes } else { 0 };
+                let code = Arc::new(FileContents::from_source(overwrites_with_calls(
+                    writes, statement, errors,
+                )));
+                group.bench_function(
+                    &name,
+                    checked(
+                        || {
+                            assert_eq!(
+                                check_module(code.dupe(), "bench", BENCH_FILE),
+                                expected,
+                                "{name}"
+                            )
+                        },
+                        || check_module(code.dupe(), "bench", BENCH_FILE),
+                    ),
+                );
+            }
+        }
     }
     group.finish();
 }
@@ -643,14 +963,19 @@ fn disabled_open_match_exhaustiveness_check(c: &mut Criterion) {
     let code = Arc::new(FileContents::from_source(
         disabled_open_match_exhaustiveness(MATCHES, 8),
     ));
-    assert_eq!(
-        check_module_error_counts(code.dupe(), "bench", BENCH_FILE, Require::Errors),
-        (0, MATCHES),
-        "benchmark should produce one disabled open-type diagnostic per match"
+    c.bench_function(
+        "disabled_open_match_exhaustiveness_256x8",
+        checked(
+            || {
+                assert_eq!(
+                    check_module_error_counts(code.dupe(), "bench", BENCH_FILE, Require::Errors),
+                    (0, MATCHES),
+                    "benchmark should produce one disabled open-type diagnostic per match"
+                )
+            },
+            || check_module(code.dupe(), "bench", BENCH_FILE),
+        ),
     );
-    c.bench_function("disabled_open_match_exhaustiveness_256x8", |b| {
-        b.iter(|| check_module(code.dupe(), "bench", BENCH_FILE))
-    });
 }
 
 fn protocol_mismatch(c: &mut Criterion) {
@@ -661,6 +986,29 @@ fn protocol_mismatch(c: &mut Criterion) {
         protocol_binding_mismatch(100, 10),
         10,
     );
+}
+
+/// Reading a type parameter's default or bound must stay cheap: displaying a type compares each
+/// argument with its parameter's default, and hashing a type hashes its parameters' identities.
+fn type_parameter_defaults(c: &mut Criterion) {
+    let mut group = c.benchmark_group("type_parameter_defaults");
+    for (name, errors, expected_errors) in [
+        ("displayed_errors_300", true, 1800),
+        ("protocol_checks_300", false, 0),
+    ] {
+        let code = Arc::new(FileContents::from_source(defaulted_type_params(
+            300, errors,
+        )));
+        assert_eq!(
+            check_module(code.dupe(), "bench", BENCH_FILE),
+            expected_errors,
+            "{name}"
+        );
+        group.bench_function(name, |b| {
+            b.iter(|| check_module(code.dupe(), "bench", BENCH_FILE))
+        });
+    }
+    group.finish();
 }
 
 fn union_narrowing(c: &mut Criterion) {
@@ -677,6 +1025,22 @@ fn vararg_call(c: &mut Criterion) {
 
 fn typevar_mapping(c: &mut Criterion) {
     measure(c, "typevar_join_256", typevar_join(256), 0);
+}
+
+/// Each pair adds bounds to the same key and value variables in the dict constructor.
+fn dict_from_pairs(c: &mut Criterion) {
+    for count in [500, 1000, 2000] {
+        let pairs = joined(count, ",\n", |i| {
+            let extra = if i % 3 == 0 { ", C" } else { "" };
+            format!(r#"("k{i}", ("v{i}", A, B{extra}))"#)
+        });
+        measure(
+            c,
+            &format!("dict_from_pairs_{count}"),
+            format!("A = 1\nB = 2\nC = 3\nx = dict([\n{pairs}\n])"),
+            0,
+        );
+    }
 }
 
 fn anon_typed_dict(c: &mut Criterion) {
@@ -719,7 +1083,7 @@ fn overloads(c: &mut Criterion) {
         c,
         "overload_resolution_10x20",
         overload_resolution(10, 20),
-        0,
+        1,
     );
 }
 
@@ -882,6 +1246,24 @@ fn constructor_dispatch(c: &mut Criterion) {
     );
 }
 
+fn return_inference(c: &mut Criterion) {
+    measure(
+        c,
+        "return_inference_cycle_300",
+        return_inference_cycle(300),
+        0,
+    );
+}
+
+fn numeric_library(c: &mut Criterion) {
+    measure(
+        c,
+        "numeric_library_module_40",
+        numeric_library_module(40),
+        80,
+    );
+}
+
 fn pandas_method_dispatch(c: &mut Criterion) {
     measure_module(
         c,
@@ -995,14 +1377,19 @@ fn suggestion_whole_file(c: &mut Criterion) {
         let code = Arc::new(FileContents::from_source(unresolved_names(
             1000, 100, &shape,
         )));
-        assert_eq!(
-            check_module(code.dupe(), "bench", BENCH_FILE),
-            100,
-            "benchmark `{name}` produced an unexpected error count"
+        group.bench_function(
+            &name,
+            checked(
+                || {
+                    assert_eq!(
+                        check_module(code.dupe(), "bench", BENCH_FILE),
+                        100,
+                        "benchmark `{name}` produced an unexpected error count"
+                    )
+                },
+                || check_module(code.dupe(), "bench", BENCH_FILE),
+            ),
         );
-        group.bench_function(&name, |b| {
-            b.iter(|| check_module(code.dupe(), "bench", BENCH_FILE))
-        });
     }
     group.finish();
 }
@@ -1038,22 +1425,27 @@ fn suggestion_discarded_errors(c: &mut Criterion) {
         100,
         &ScopeShape::Long,
     )));
-    // Checked, the same source has to produce one error per unresolved name, or
-    // it no longer holds the names whose lookup this is here to measure.
-    assert_eq!(
-        check_module(code.dupe(), "bench", BENCH_FILE),
-        100,
-        "the source should hold one unresolved name per error"
-    );
-    assert_eq!(
-        check_module_at(code.dupe(), "bench", BENCH_FILE, Require::Exports),
-        0,
-        "a module below `Require::Errors` should report nothing"
-    );
     let mut group = c.benchmark_group("suggestion_whole_file");
-    group.bench_function("discarded_errors_1k_scope_100_missing", |b| {
-        b.iter(|| check_module_at(code.dupe(), "bench", BENCH_FILE, Require::Exports))
-    });
+    group.bench_function(
+        "discarded_errors_1k_scope_100_missing",
+        checked(
+            || {
+                // Checked, the same source has to produce one error per unresolved name, or
+                // it no longer holds the names whose lookup this is here to measure.
+                assert_eq!(
+                    check_module(code.dupe(), "bench", BENCH_FILE),
+                    100,
+                    "the source should hold one unresolved name per error"
+                );
+                assert_eq!(
+                    check_module_at(code.dupe(), "bench", BENCH_FILE, Require::Exports),
+                    0,
+                    "a module below `Require::Errors` should report nothing"
+                );
+            },
+            || check_module_at(code.dupe(), "bench", BENCH_FILE, Require::Exports),
+        ),
+    );
     group.finish();
 }
 
@@ -1071,11 +1463,14 @@ fn suggestion_search(c: &mut Criterion) {
     });
 
     // A genuine typo, so a match is found early and tightens the bound for
-    // every candidate after it.
-    let names = scope_names(100_000, &ScopeShape::Spread);
+    // every candidate after it. The names are built when the benchmark runs, so
+    // that the process CodSpeed starts for each other benchmark does not build
+    // them.
+    let names = LazyLock::new(|| scope_names(100_000, &ScopeShape::Spread));
     let typo = Name::new(format!("Cand{}0000123", "Q".repeat(12)));
     c.bench_function("suggestion_typo_100k", |b| {
-        b.iter(|| black_box(search(black_box(&typo), &names, &builtins)))
+        let names = &*names;
+        b.iter(|| black_box(search(black_box(&typo), names, &builtins)))
     });
 }
 
@@ -1185,48 +1580,51 @@ fn misspell(name: &Name) -> Name {
 }
 
 fn suggestion_real(c: &mut Criterion) {
-    let builtins = real_builtins();
-    let scope = real_scope(100_000);
+    // Built when a benchmark first runs, so that the process CodSpeed starts for
+    // each other benchmark does not read every bundled stub.
+    let corpus = LazyLock::new(|| (real_builtins(), real_scope(100_000)));
 
     // No candidate is close, so every one has to be rejected. This is the shape
     // production hits on a file full of names from an import that failed.
     let unknown = Name::new("Zqxjkvwmpfghbd");
-    assert!(
-        search(&unknown, &scope, &builtins).is_none(),
-        "`suggestion_real_unknown` found a match, so it no longer measures the rejection path"
-    );
     c.bench_function("suggestion_real_unknown", |b| {
-        b.iter(|| black_box(search(black_box(&unknown), &scope, &builtins)))
+        let (builtins, scope) = &*corpus;
+        assert!(
+            search(&unknown, scope, builtins).is_none(),
+            "`suggestion_real_unknown` found a match, so it no longer measures the rejection path"
+        );
+        b.iter(|| black_box(search(black_box(&unknown), scope, builtins)))
     });
 
     // An ordinary typo: the name it was meant to be is in scope, one edit away.
-    let target = scope[scope.len() / 2].0.clone();
-    let typo = misspell(&target);
-    assert_eq!(
-        search(&typo, &scope, &builtins).as_ref(),
-        Some(&target),
-        "`suggestion_real_typo` should recover the name it misspells"
-    );
     c.bench_function("suggestion_real_typo", |b| {
-        b.iter(|| black_box(search(black_box(&typo), &scope, &builtins)))
+        let (builtins, scope) = &*corpus;
+        let target = &scope[scope.len() / 2].0;
+        let typo = misspell(target);
+        assert_eq!(
+            search(&typo, scope, builtins).as_ref(),
+            Some(target),
+            "`suggestion_real_typo` should recover the name it misspells"
+        );
+        b.iter(|| black_box(search(black_box(&typo), scope, builtins)))
     });
 
     // The same, but misspelling one of the long generated names, which select a
     // wider distance tier and survive the length filter against more candidates.
-    let longest = scope
-        .iter()
-        .max_by_key(|(name, _, _)| name.as_str().len())
-        .expect("scope is not empty")
-        .0
-        .clone();
-    let long_typo = misspell(&longest);
-    assert_eq!(
-        search(&long_typo, &scope, &builtins).as_ref(),
-        Some(&longest),
-        "`suggestion_real_long_typo` should recover the name it misspells"
-    );
     c.bench_function("suggestion_real_long_typo", |b| {
-        b.iter(|| black_box(search(black_box(&long_typo), &scope, &builtins)))
+        let (builtins, scope) = &*corpus;
+        let longest = &scope
+            .iter()
+            .max_by_key(|(name, _, _)| name.as_str().len())
+            .expect("scope is not empty")
+            .0;
+        let long_typo = misspell(longest);
+        assert_eq!(
+            search(&long_typo, scope, builtins).as_ref(),
+            Some(longest),
+            "`suggestion_real_long_typo` should recover the name it misspells"
+        );
+        b.iter(|| black_box(search(black_box(&long_typo), scope, builtins)))
     });
 }
 
@@ -1261,15 +1659,20 @@ fn nested_scopes(depth: usize, per_scope: usize, missing: usize) -> String {
 
 fn suggestion_nested(c: &mut Criterion) {
     let code = Arc::new(FileContents::from_source(nested_scopes(16, 60, 20)));
-    assert_eq!(
-        check_module(code.dupe(), "bench", BENCH_FILE),
-        20,
-        "benchmark `suggestion_whole_file/nested_scopes` produced an unexpected error count"
-    );
     let mut group = c.benchmark_group("suggestion_whole_file");
-    group.bench_function("nested_scopes_16_deep", |b| {
-        b.iter(|| check_module(code.dupe(), "bench", BENCH_FILE))
-    });
+    group.bench_function(
+        "nested_scopes_16_deep",
+        checked(
+            || {
+                assert_eq!(
+                    check_module(code.dupe(), "bench", BENCH_FILE),
+                    20,
+                    "benchmark `suggestion_whole_file/nested_scopes` produced an unexpected error count"
+                )
+            },
+            || check_module(code.dupe(), "bench", BENCH_FILE),
+        ),
+    );
     group.finish();
 }
 
@@ -1284,6 +1687,31 @@ fn long_function(names: usize, body: impl Iterator<Item = String>) -> String {
         source.push_str(&statement);
     }
     source.push_str("    return v0\n");
+    source
+}
+
+/// A function whose body is one `try` statement, with the body `body` and the clauses `clauses`.
+fn try_function(body: impl Iterator<Item = String>, clauses: &str) -> String {
+    let mut source = String::from(
+        "def g() -> None: ...\n\ndef h() -> bool: ...\n\ndef f() -> None:\n    try:\n",
+    );
+    for statement in body {
+        source.push_str(&statement);
+    }
+    source.push_str(clauses);
+    source
+}
+
+/// A function whose body is one `with` statement over `items` context managers that cannot
+/// suppress an exception, with the body `body`.
+fn with_function(items: usize, body: impl Iterator<Item = String>) -> String {
+    let mut source = format!(
+        "class Lock:\n    def __enter__(self) -> None: ...\n    def __exit__(self, *args: object) -> None: ...\n\nclass Box:\n    value: int\n\ndef g() -> None: ...\n\ndef f(box: Box) -> None:\n    with {}:\n",
+        joined(items, ", ", |k| format!("Lock() as t{k}"))
+    );
+    for statement in body {
+        source.push_str(&statement);
+    }
     source
 }
 
@@ -1359,6 +1787,32 @@ fn flow_merges(c: &mut Criterion) {
                 })
             }),
         ),
+        // The body of a `with` statement that may raise after each of many writes, whose join
+        // sees the states there: many names written before many writes of one name, and many
+        // names each written before one, after a point that may or may not raise.
+        (
+            "with_body_writes_then_raise_points_1k",
+            with_function(
+                1,
+                (0..1000)
+                    .map(|k| format!("        a{k} = {k}\n"))
+                    .chain((0..1000).map(|k| format!("        x = {k}\n        g()\n"))),
+            ),
+        ),
+        (
+            "with_body_raise_points_after_writes_3k",
+            with_function(
+                1,
+                iter::once("        box.value\n".to_owned())
+                    .chain((0..3000).map(|k| format!("        x{k} = {k}\n        g()\n"))),
+            ),
+        ),
+        // A `with` statement over many context managers, each of which may suppress what the
+        // later ones raise.
+        (
+            "with_many_items_200",
+            with_function(200, iter::once("        pass\n".to_owned())),
+        ),
         (
             "many_loops_in_one_loop_10k",
             long_function(
@@ -1372,14 +1826,67 @@ fn flow_merges(c: &mut Criterion) {
     let mut group = c.benchmark_group("flow_merges");
     for (name, source) in cases {
         let code = Arc::new(FileContents::from_source(source));
-        assert_eq!(
-            check_module(code.dupe(), "bench", BENCH_FILE),
-            0,
-            "benchmark `flow_merges/{name}` produced errors"
+        group.bench_function(
+            name,
+            checked(
+                || {
+                    assert_eq!(
+                        check_module(code.dupe(), "bench", BENCH_FILE),
+                        0,
+                        "benchmark `flow_merges/{name}` produced errors"
+                    )
+                },
+                || check_module(code.dupe(), "bench", BENCH_FILE),
+            ),
         );
-        group.bench_function(name, |b| {
-            b.iter(|| check_module(code.dupe(), "bench", BENCH_FILE))
-        });
+    }
+    // The body of a `try` statement that writes many names and then many values of one name, with
+    // a call after each that may raise, and that errors where the call has an argument; under a
+    // `finally` body, also with a `return` after each.
+    let except = "    except ValueError:\n        pass\n";
+    let finally = "    finally:\n        pass\n";
+    let returning = "\n        if h():\n            return";
+    for (name, call, clauses, expected_errors) in [
+        ("try_body_writes_then_raise_points_2k", "g()", except, 0),
+        (
+            "try_body_writes_then_erroring_raise_points_2k",
+            "g(1)",
+            except,
+            2000,
+        ),
+        ("try_finally_writes_then_raise_points_2k", "g()", finally, 0),
+        (
+            "try_finally_writes_then_returns_2k",
+            &format!("g(){returning}"),
+            finally,
+            0,
+        ),
+        (
+            "try_finally_writes_then_erroring_returns_2k",
+            &format!("g(1){returning}"),
+            finally,
+            2000,
+        ),
+    ] {
+        let code = Arc::new(FileContents::from_source(try_function(
+            (0..2000)
+                .map(|k| format!("        a{k} = {k}\n"))
+                .chain((0..2000).map(|k| format!("        x = {k}\n        {call}\n"))),
+            clauses,
+        )));
+        group.bench_function(
+            name,
+            checked(
+                || {
+                    assert_eq!(
+                        check_module(code.dupe(), "bench", BENCH_FILE),
+                        expected_errors,
+                        "benchmark `flow_merges/{name}`"
+                    )
+                },
+                || check_module(code.dupe(), "bench", BENCH_FILE),
+            ),
+        );
     }
     group.finish();
 }
@@ -1389,15 +1896,20 @@ criterion_group!(
     attribute_initialization,
     smoke,
     guarded_initialization,
+    nested_loops,
+    try_join,
+    repeated_overwrites,
     enum_members,
     enum_value_access,
     enum_exhaustiveness,
     disabled_open_match_exhaustiveness_check,
     protocol_mismatch,
+    type_parameter_defaults,
     union_narrowing,
     isinstance_narrowing,
     vararg_call,
     typevar_mapping,
+    dict_from_pairs,
     anon_typed_dict,
     typed_dict_unions,
     overloads,
@@ -1409,6 +1921,8 @@ criterion_group!(
     method_name_collision,
     constructor_dispatch,
     pandas_method_dispatch,
+    return_inference,
+    numeric_library,
     comment_heavy_module,
     suggestion_search,
     suggestion_whole_file,

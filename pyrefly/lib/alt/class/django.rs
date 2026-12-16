@@ -45,7 +45,6 @@ use crate::alt::answers::LookupAnswer;
 use crate::alt::answers_solver::AnswersSolver;
 use crate::alt::callable::CallArg;
 use crate::alt::callable::CallKeyword;
-use crate::alt::callable::CallValue;
 use crate::alt::class::class_field::ClassAttribute;
 use crate::alt::class::class_field::ClassField;
 use crate::alt::class::enums::VALUE_PROP;
@@ -157,6 +156,7 @@ enum SqlNullRule {
 pub(crate) enum DjangoCall {
     Annotate,
     Aggregate,
+    AsManager,
     FromQueryset,
     GetUserModel,
     Expression(ExpressionTypeRule),
@@ -223,6 +223,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 Some(DjangoCall::Annotate)
             } else if symbol.name == AGGREGATE {
                 Some(DjangoCall::Aggregate)
+            } else if symbol.name == AS_MANAGER && cls.is(KnownClass::DjangoQuerySet) {
+                Some(DjangoCall::AsManager)
             } else {
                 None
             }
@@ -391,7 +393,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let Some(attributes) = attributes else {
             return result;
         };
-        let mut queryset = match result {
+        let queryset = match result {
             Type::ClassType(queryset) => queryset,
             result => return result,
         };
@@ -435,12 +437,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
         let row = row.clone().with_instance_fields(fields);
         base.targs_mut().as_mut()[1] = self.heap.mk_class_type(row);
-        if queryset.is(KnownClass::DjangoQuerySet) {
-            queryset = base;
-        } else {
-            queryset = queryset.with_django_base(base);
-        }
-        self.heap.mk_class_type(queryset)
+        self.heap.mk_class_type(queryset.with_django_base(base))
     }
 
     /// Preserve constructor arguments whose meaning depends on the receiving query.
@@ -455,52 +452,37 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let Type::ClassType(expression) = &result else {
             return result;
         };
-        let keyword = |name: &str| {
-            keywords
-                .iter()
-                .find(|kw| kw.arg.is_some_and(|arg| arg.id == name))
-                .map(|kw| kw.value)
-        };
-        // As in `Arguments::find_argument_value`, a position counts only arguments before a star.
-        let argument = |name: &str, position: usize| {
-            keyword(name).or_else(|| {
-                args.iter()
-                    .map_while(|arg| match arg {
-                        CallArg::Arg(value) => Some(*value),
-                        CallArg::Star(..) => None,
-                    })
-                    .nth(position)
-            })
-        };
-        let infer = |value: CallValue| value.infer(self, errors);
         let sources = if matches!(
             rule,
             ExpressionTypeRule::Reference | ExpressionTypeRule::Value
         ) {
+            let name = if rule == ExpressionTypeRule::Reference {
+                "name"
+            } else {
+                "value"
+            };
             vec![
-                argument(
-                    if rule == ExpressionTypeRule::Reference {
-                        "name"
-                    } else {
-                        "value"
-                    },
-                    0,
-                )
-                .map_or_else(|| self.heap.mk_any_implicit(), infer),
+                self.arg_type(args, keywords, 0, name, errors)
+                    .unwrap_or_else(|| self.heap.mk_any_implicit()),
             ]
         } else if rule == ExpressionTypeRule::When {
-            vec![argument("then", 1).map_or_else(|| self.heap.mk_none(), infer)]
+            vec![
+                self.arg_type(args, keywords, 1, "then", errors)
+                    .unwrap_or_else(|| self.heap.mk_none()),
+            ]
         } else if args.iter().any(|arg| matches!(arg, CallArg::Star(..))) {
             // A star argument can supply an unknown number of sources.
             vec![self.heap.mk_any_implicit()]
         } else if expression.is(KnownClass::DjangoCast)
             || expression.is(KnownClass::DjangoExpressionWrapper)
         {
-            argument("expression", 0).into_iter().map(infer).collect()
+            self.arg_type(args, keywords, 0, "expression", errors)
+                .into_iter()
+                .collect()
         } else {
             args.iter()
                 .map(|arg| match arg {
-                    CallArg::Arg(value) | CallArg::Star(value, _) => infer(*value),
+                    CallArg::Arg(value) | CallArg::Star(value, _) => value.infer(self, errors),
                 })
                 .collect()
         };
@@ -508,14 +490,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             || expression.is(KnownClass::DjangoExpressionWrapper)
             || expression.is(KnownClass::DjangoCast)
         {
-            argument("output_field", 1)
+            self.arg_type(args, keywords, 1, "output_field", errors)
         } else {
-            keyword("output_field")
+            self.keyword_arg_type(keywords, "output_field", errors)
         };
         let output_type = output_field
-            .map(|value| self.django_expression_field_type(&infer(value)))
+            .map(|field| self.django_expression_field_type(&field))
             .unwrap_or_else(|| self.heap.mk_none());
-        let default = keyword("default").map_or_else(|| self.heap.mk_none(), infer);
+        let default = self
+            .keyword_arg_type(keywords, "default", errors)
+            .unwrap_or_else(|| self.heap.mk_none());
         self.heap
             .mk_class_type(
                 expression
@@ -1212,52 +1196,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .any(|ancestor| ancestor.is(KnownClass::DjangoField))
     }
 
-    /// Bind a generated manager and its initial queryset for a class-body assignment.
-    /// The caller checks that the receiving class is a Django model.
-    fn get_django_manager_from_queryset_type(
-        &self,
-        model: &Class,
-        initial_value_expr: &Expr,
-    ) -> Option<Type> {
-        let call = initial_value_expr.as_call_expr()?;
-        let Expr::Attribute(attr) = call.func.as_ref() else {
-            return None;
-        };
-        if attr.attr.id != AS_MANAGER {
-            return None;
-        }
-        let callee = self.expr_infer(&call.func, &self.error_swallower());
-        if !callee
-            .toplevel_func_metadata()
-            .is_some_and(|metadata| self.is_django_as_manager(metadata))
-        {
-            return None;
-        }
-        let receiver = self.expr_infer(&attr.value, &self.error_swallower());
-        let (_, Type::ClassType(queryset)) = self.unwrap_class_object_silently(&receiver)? else {
-            return None;
-        };
-        let model = self.heap.mk_self_type(self.as_class_type_unchecked(model));
-        let queryset = self.bind_django_queryset_to_model(queryset, &model)?;
-        let Type::ClassDef(manager) = self.try_get_from_export(
-            ModuleName::from_str("django.db.models.manager"),
-            Name::new_static("Manager"),
-        )?
-        else {
-            return None;
-        };
-        let manager = self.specialize_nontypeddict_to_classtype(
-            manager,
-            vec![model],
-            TextRange::default(),
-            &self.error_swallower(),
-        );
-        Some(
-            self.heap
-                .mk_class_type(manager.with_django_queryset(queryset)),
-        )
-    }
-
     /// Bind a constructor or `as_manager()` assignment to its receiving model.
     pub(crate) fn get_django_manager_assignment_type(
         &self,
@@ -1265,16 +1203,36 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         initial_value_expr: &Expr,
         errors: &ErrorCollector,
     ) -> Option<Type> {
-        if let Some(manager) = self.get_django_manager_from_queryset_type(model, initial_value_expr)
-        {
-            self.expr_infer(initial_value_expr, errors);
-            return Some(manager);
-        }
         let call = initial_value_expr.as_call_expr()?;
         let callee = self.expr_infer(&call.func, &self.error_swallower());
-        let (_, constructor) = self.unwrap_class_object_silently(&callee)?;
-        let Type::ClassType(constructor) = constructor else {
-            return None;
+        let constructor = if let Some(DjangoCall::AsManager) = callee
+            .toplevel_func_metadata()
+            .and_then(|metadata| self.django_function_call(metadata))
+        {
+            // `QuerySet.as_manager()` constructs `Manager.from_queryset(cls)`.
+            let Expr::Attribute(attr) = call.func.as_ref() else {
+                return None;
+            };
+            let receiver = self.expr_infer(&attr.value, &self.error_swallower());
+            let (_, Type::ClassType(queryset)) = self.unwrap_class_object_silently(&receiver)?
+            else {
+                return None;
+            };
+            let Type::ClassDef(manager) = self.try_get_from_export(
+                ModuleName::from_str("django.db.models.manager"),
+                Name::new_static("Manager"),
+            )?
+            else {
+                return None;
+            };
+            self.as_class_type_unchecked(manager)
+                .with_django_queryset(queryset)
+        } else {
+            let (_, Type::ClassType(constructor)) = self.unwrap_class_object_silently(&callee)?
+            else {
+                return None;
+            };
+            constructor
         };
         let mut base = iter::once(&constructor)
             .chain(
@@ -1290,14 +1248,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         };
         // A class that `from_queryset` returns carries its queryset: `Manager` on itself, which
         // is then also `base`, and a strict subclass on its effective base. A class that
-        // inherits from one finds it on `base`.
-        let queryset = [Some(&base), constructor.effective_base()]
+        // inherits from one finds it on `base`. The effective base comes first, because the
+        // latest `from_queryset` call sets the queryset that all manager methods use at runtime.
+        let queryset = [constructor.effective_base(), Some(&base)]
             .into_iter()
             .flatten()
-            .find_map(|cls| match cls.django_specialization() {
-                Some(DjangoSpecialization::Queryset(queryset)) => Some(queryset.clone()),
-                _ => None,
-            });
+            .find_map(ClassType::django_queryset)
+            .cloned();
         // Tentative diagnostics stay local until this path accepts the constructor result.
         let inference_errors = self.error_collector();
         let Type::ClassType(mut manager) = self.expr_infer(initial_value_expr, &inference_errors)
@@ -1324,9 +1281,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 self.bind_django_queryset_to_model(queryset.clone(), &model)?,
             );
         }
-        let manager = if manager.class_object() == base.class_object() {
-            base
-        } else if model_parameter.is_some() && queryset.is_none() {
+        let manager = if model_parameter.is_some() && queryset.is_none() {
             manager
         } else {
             // Bare and concretely bound subclasses cannot express rebinding in their arguments,
@@ -1345,37 +1300,19 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         keywords: &[CallKeyword],
         errors: &ErrorCollector,
     ) -> Type {
-        let queryset_class = keywords
-            .iter()
-            .find(|kw| kw.arg.is_some_and(|arg| arg.id == "queryset_class"))
-            .map(|kw| kw.value)
-            .or_else(|| match args.first() {
-                Some(CallArg::Arg(value)) => Some(*value),
-                Some(CallArg::Star(..)) | None => None,
-            });
-        let Some(queryset_class) = queryset_class else {
+        let Some(queryset_class) = self.arg_type(args, keywords, 0, "queryset_class", errors)
+        else {
             return result;
         };
         let (Some((_, Type::ClassType(queryset))), Some((_, Type::ClassType(manager)))) = (
-            self.unwrap_class_object_silently(&queryset_class.infer(self, errors)),
+            self.unwrap_class_object_silently(&queryset_class),
             self.unwrap_class_object_silently(&result),
         ) else {
             return result;
         };
         // `Manager` carries the queryset itself, and a strict subclass carries it on its
         // effective `Manager` base.
-        if manager.is(KnownClass::DjangoManager) {
-            return self.heap.mk_type_of(
-                self.heap
-                    .mk_class_type(manager.with_django_queryset(queryset)),
-            );
-        }
-        let Some(base) = self
-            .get_mro_for_class(manager.class_object())
-            .ancestors(self.stdlib)
-            .find(|base| base.is(KnownClass::DjangoManager))
-            .map(|base| base.substitute_with(&manager.substitution(), self))
-        else {
+        let Some(base) = self.django_known_base(&manager, KnownClass::DjangoManager) else {
             return result;
         };
         self.heap.mk_type_of(
@@ -1421,11 +1358,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         {
             base.targs_mut().as_mut()[1] = model.clone();
         }
-        Some(if queryset.is(KnownClass::DjangoQuerySet) {
-            base
-        } else {
-            queryset.with_django_base(base)
-        })
+        Some(queryset.with_django_base(base))
     }
 
     /// Return the effective QuerySet base, including a construction-time specialization.
@@ -1435,17 +1368,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         } else {
             self.django_known_base(cls, KnownClass::DjangoQuerySet)
         }
-    }
-
-    /// Identify Django's implementation, including access through a subclass.
-    fn is_django_as_manager(&self, metadata: &FuncMetadata) -> bool {
-        metadata.kind.to_func_symbol(self).is_some_and(|symbol| {
-            symbol.name == AS_MANAGER
-                && symbol
-                    .cls
-                    .as_ref()
-                    .is_some_and(|cls| cls.is(KnownClass::DjangoQuerySet))
-        })
     }
 
     /// Check manager replacements by nominal type, independently of their attribute names.
@@ -1464,6 +1386,44 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             )
             .find(|base| base.is(known))
             .map(|base| base.substitute_with(&cls.substitution(), self))
+    }
+
+    /// The queryset whose methods instances of `cls` forward, if any. A model's manager carries it
+    /// itself or on its effective base, and other instances find it on their `Manager` base.
+    pub(crate) fn django_forwarded_queryset(&self, cls: &ClassType) -> Option<ClassType> {
+        match cls.django_specialization() {
+            Some(DjangoSpecialization::Queryset(queryset)) => Some(queryset.clone()),
+            Some(DjangoSpecialization::EffectiveBase(base)) => base.django_queryset().cloned(),
+            Some(
+                DjangoSpecialization::TargetPkType(_)
+                | DjangoSpecialization::Field { .. }
+                | DjangoSpecialization::Expression { .. },
+            ) => None,
+            None => self
+                .django_known_base(cls, KnownClass::DjangoManager)?
+                .django_queryset()
+                .cloned(),
+        }
+    }
+
+    /// Find a queryset method on an instance of a class that inherits from a manager class that
+    /// `from_queryset` returns. Model assignment records the queryset on the instance itself, but
+    /// other instances, such as `self` in the class's methods, find it on their `Manager` base.
+    /// `defining_class` defines the class's member named `name`, if any. As on a model's manager,
+    /// the queryset supplies only missing members and the `BaseManager` methods that return it.
+    pub(crate) fn get_django_inherited_queryset_attribute(
+        &self,
+        cls: &ClassType,
+        name: &Name,
+        defining_class: Option<&Class>,
+    ) -> Option<ClassAttribute> {
+        if cls.has_instance_specialization()
+            || defining_class.is_some_and(|cls| !cls.is(KnownClass::DjangoBaseManager))
+        {
+            return None;
+        }
+        let base = self.django_known_base(cls, KnownClass::DjangoManager)?;
+        self.get_django_instance_attribute(&base, name)
     }
 
     /// Resolve generated members through the same path as ordinary instance members.
@@ -1572,6 +1532,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 ))
             }
             DjangoSpecialization::Queryset(queryset) => {
+                // A manager that no model receives binds its queryset to its own model argument.
+                // A model's manager already has a queryset bound to that model.
+                let [model] = cls.targs().as_slice() else {
+                    return None;
+                };
+                let queryset = &self.bind_django_queryset_to_model(queryset.clone(), model)?;
                 let manager_member =
                     self.get_class_member_with_defining_class(cls.class_object(), name);
                 if let Some(member) = &manager_member

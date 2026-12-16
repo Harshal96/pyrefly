@@ -64,15 +64,15 @@ assert_type(y, Literal[7, 100])
 "#,
 );
 
-// A `while` disabled by the environment is live under another configuration, so its body
-// is bound as ordinary code and keeps reporting real problems.
+// A `while` body that the configuration rules out is not checked, like an `if` suite that it
+// rules out.
 testcase!(
-    test_environment_gated_while_body_still_checked,
+    test_environment_gated_while_body_not_checked,
     r#"
 import sys
 
 while sys.version_info >= (3, 99):
-    undefined_helper()  # E: Could not find name `undefined_helper`
+    undefined_helper()
 
 while False:
     also_undefined  # E: This code is unreachable
@@ -102,6 +102,128 @@ def f():
     if sys.version_info < (3, 14):
         return
     from nonexistent import x
+"#,
+);
+
+// https://github.com/facebook/pyrefly/issues/5593
+testcase!(
+    test_version_gated_return_skips_unreachable_module_attribute,
+    TestEnv::new_with_version(PythonVersion::new(3, 10, 0)),
+    r#"
+import copy
+import sys
+
+def via_attribute(x: object) -> object:
+    if sys.version_info < (3, 13):
+        return x
+    return copy.replace(x)
+
+def via_else(x: object) -> object:
+    if sys.version_info < (3, 13):
+        return x
+    else:
+        return copy.replace(x)
+
+def nested(x: object, flag: bool) -> object:
+    if flag:
+        if sys.version_info < (3, 13):
+            return x
+        return copy.replace(x)
+    return copy.replace(x)  # E: No attribute `replace` in module `copy`
+
+def name_errors_are_kept(x: object) -> object:
+    if sys.version_info < (3, 13):
+        return x
+    return undefined_name  # E: Could not find name `undefined_name`
+"#,
+);
+
+testcase!(
+    test_version_gated_assert_skips_unreachable_module_attribute,
+    TestEnv::new_with_version(PythonVersion::new(3, 10, 0)),
+    r#"
+import copy
+import sys
+
+assert sys.version_info >= (3, 13)
+copy.replace(object())
+"#,
+);
+
+// https://github.com/pyrefly-org/pyrefly/issues/5580
+testcase!(
+    test_platform_gated_return_skips_unreachable_module_attribute,
+    TestEnv::new_with_platform(PythonPlatform::linux()),
+    r#"
+import asyncio
+import sys
+
+def f() -> None:
+    if sys.platform != "win32":
+        return
+    asyncio.WindowsSelectorEventLoopPolicy()
+"#,
+);
+
+// The `finally` suite runs even when the `try` suite returns, so it is still checked.
+testcase!(
+    test_version_gated_return_in_try_still_checks_finally,
+    TestEnv::new_with_version(PythonVersion::new(3, 10, 0)),
+    r#"
+import sys
+
+def f() -> int:
+    try:
+        if sys.version_info < (3, 13):
+            return 0
+    finally:
+        return 1 + "bad"  # E: `+` is not supported between `Literal[1]` and `Literal['bad']`
+"#,
+);
+
+testcase!(
+    test_version_gated_assert_in_try_still_checks_finally,
+    TestEnv::new_with_version(PythonVersion::new(3, 10, 0)),
+    r#"
+import sys
+
+def f() -> None:
+    try:
+        assert sys.version_info >= (3, 13)
+        1 + "inactive try tail"
+    finally:
+        1 + "live finally"  # E: `+` is not supported between `Literal[1]` and `Literal['live finally']`
+    1 + "inactive after try"
+"#,
+);
+
+// Python rejects these when compiling, so they are reported even in inactive code.
+testcase!(
+    test_version_gated_return_keeps_compile_time_errors,
+    TestEnv::new_with_version(PythonVersion::new(3, 10, 0)),
+    r#"
+import sys
+from typing import AsyncIterator
+
+async def items() -> AsyncIterator[int]:
+    yield 1
+    if sys.version_info < (3, 13):
+        return
+    return 42  # E: Return statement with value is not allowed in async generator
+"#,
+);
+
+testcase!(
+    test_version_gated_module_attribute_is_checked_on_newer_python,
+    TestEnv::new_with_version(PythonVersion::new(3, 13, 0)),
+    r#"
+import copy
+import sys
+
+def f(x: object) -> object:
+    if sys.version_info < (3, 13):
+        return x
+    return copy.nonexistent(x)  # E: No attribute `nonexistent` in module `copy`
 "#,
 );
 
@@ -252,14 +374,14 @@ print("not reported for parity") if False else None
 testcase!(
     test_guarded_initialization_preserves_narrowing,
     r#"
-from typing import assert_type
+from typing import Literal, assert_type
 
 def f(b: str):
     x: int | None = None
     if b == "bar":
         x = 3
     if b == "bar":
-        assert_type(x, int | None)
+        assert_type(x, Literal[3])
 
 def narrowed(a: bool, z: int | None) -> None:
     x: int | None = None
@@ -277,6 +399,432 @@ def invalidated_predicate(b: str):
     b = "baz"
     if b == "bar":
         assert_type(x, int | None)
+"#,
+);
+
+testcase!(
+    test_guarded_assignment_narrowing,
+    r#"
+from typing import Any, Literal, assert_type
+
+def original():
+    x: int | None = None
+    b = "foo"
+    if b == "bar":
+        x = 3
+    if b == "bar":
+        assert_type(x, Literal[3])
+
+def repeated(a: bool):
+    x: int | None = None
+    if a:
+        x = 3
+    if a:
+        assert_type(x, Literal[3])
+    if a:
+        assert_type(x, Literal[3])
+    assert_type(x, int | None)
+
+def negated(a: str):
+    x: int | None = None
+    if a != "ready":
+        x = 3
+    if not (a == "ready"):
+        assert_type(x, Literal[3])
+
+def short_circuit(a: bool):
+    x: int | None = None
+    if a:
+        x = 3
+    a and assert_type(x, Literal[3])
+    assert a
+    assert_type(x, Literal[3])
+
+def later_assignment(a: bool):
+    x: int | None = None
+    if a:
+        x = 3
+    if a:
+        x = 4
+    if a:
+        assert_type(x, Literal[4])
+
+def intervening_narrow(a: bool, z: int | str | None):
+    x: int | str | None = None
+    if a:
+        x = z
+    assert isinstance(x, int)
+    if a:
+        assert_type(x, int)
+
+def gradual_narrow(a: bool, z: Any | None):
+    x: Any | None = None
+    if a:
+        x = z
+    if a and x:
+        assert_type(x, Any)
+    assert x
+    if a:
+        assert_type(x, Any)
+"#,
+);
+
+testcase!(
+    test_guarded_assignment_stable_guards,
+    r#"
+from enum import Enum, IntEnum
+from typing import Literal, assert_type
+
+def integer(a: int):
+    x: int | None = None
+    if a > 0:
+        x = 3
+    if a > 0:
+        assert_type(x, Literal[3])
+
+def byte_string(a: bytes):
+    x: int | None = None
+    if a == b"ready":
+        x = 3
+    if a == b"ready":
+        assert_type(x, Literal[3])
+
+def optional(a: str | None):
+    x: int | None = None
+    if a is None:
+        x = 3
+    if a is None:
+        assert_type(x, Literal[3])
+
+class Choice(Enum):
+    FIRST = 1
+    SECOND = 2
+
+def enumeration(a: Choice | None):
+    x: int | None = None
+    if a:
+        x = 3
+    if a:
+        assert_type(x, Literal[3])
+
+class Number(IntEnum):
+    ZERO = 0
+    ONE = 1
+
+def integer_enum(a: Number):
+    x: int | None = None
+    if a == 1:
+        x = 3
+    if a == 1:
+        assert_type(x, Literal[3])
+
+def literal_enum(a: Literal[Number.ZERO, Number.ONE]):
+    x: int | None = None
+    if a:
+        x = 3
+    if a:
+        assert_type(x, Literal[3])
+"#,
+);
+
+testcase!(
+    test_guarded_assignment_unstable_guard,
+    r#"
+from enum import Enum
+from typing import Any, assert_type
+
+def mutable_guard(items: list[int]):
+    x: int | None = None
+    if items:
+        x = 3
+    items.append(1)
+    if items:
+        assert_type(x, int | None)
+
+class Predicate:
+    def __bool__(self) -> bool:
+        return bool(input())
+
+    def __eq__(self, other: object) -> bool:
+        return bool(input())
+
+def custom_bool(a: Predicate):
+    x: int | None = None
+    if a:
+        x = 3
+    if a:
+        assert_type(x, int | None)
+
+def custom_eq(a: Predicate):
+    x: int | None = None
+    if a == "ready":
+        x = 3
+    if a == "ready":
+        assert_type(x, int | None)
+
+def gradual_guard(a: Any):
+    x: int | None = None
+    if a:
+        x = 3
+    if a:
+        assert_type(x, int | None)
+
+def mixed_guard(a: bool | list[int]):
+    x: int | None = None
+    if a:
+        x = 3
+    if isinstance(a, list):
+        a.append(1)
+    if a:
+        assert_type(x, int | None)
+
+class CustomEnum(Enum):
+    VALUE = 1
+
+    def __bool__(self) -> bool:
+        return bool(input())
+
+def custom_enum(a: CustomEnum):
+    x: int | None = None
+    if a:
+        x = 3
+    if a:
+        assert_type(x, int | None)
+
+class CustomEqualityEnum(Enum):
+    VALUE = 1
+
+    def __eq__(self, other: object) -> bool:
+        return bool(input())
+
+def custom_enum_eq(a: CustomEqualityEnum):
+    x: int | None = None
+    if a == 1:
+        x = 3
+    if a == 1:
+        assert_type(x, int | None)
+
+class CustomInt(int):
+    def __bool__(self) -> bool:
+        return bool(input())
+
+def custom_integer(a: CustomInt):
+    x: int | None = None
+    if a:
+        x = 3
+    if a:
+        assert_type(x, int | None)
+"#,
+);
+
+testcase!(
+    test_guarded_initialization_read_only_captures,
+    r#"
+import os
+
+DEBUG = os.environ.get("X") == "1"
+
+def global_read() -> None:
+    if DEBUG:
+        y = 3
+    if DEBUG:
+        print(y)
+
+def outer(a: bool) -> None:
+    def inner() -> None:
+        if a:
+            y = 3
+        if a:
+            print(y)
+    inner()
+"#,
+);
+
+testcase!(
+    test_guarded_assignment_inner_writes,
+    r#"
+from typing import assert_type
+
+def nonlocal_guard(a: bool):
+    def change():
+        nonlocal a
+        a = True
+    x: int | None = None
+    if a:
+        x = 3
+    change()
+    if a:
+        assert_type(x, int | None)
+
+def later_nonlocal_guard(a: bool):
+    x: int | None = None
+    if a:
+        x = 3
+    def change():
+        nonlocal a
+        a = True
+    change()
+    if a:
+        assert_type(x, int | None)
+
+def uninitialized_nonlocal_guard(a: bool):
+    def change():
+        nonlocal a
+        a = True
+    if a:
+        x = 3
+    change()
+    if a:
+        print(x)  # E: `x` may be uninitialized
+
+def nonlocal_target(a: bool):
+    x: int | None = None
+    def change():
+        nonlocal x
+        x = None
+    if a:
+        x = 3
+    change()
+    if a:
+        assert_type(x, int | None)
+
+flag: bool = False
+def change_global():
+    global flag
+    flag = True
+
+def global_guard():
+    global flag
+    x: int | None = None
+    if flag:
+        x = 3
+    change_global()
+    if flag:
+        assert_type(x, int | None)
+
+def outer(a: bool):
+    def change():
+        nonlocal a
+        a = True
+    def inner():
+        nonlocal a
+        x: int | None = None
+        if a:
+            x = 3
+        change()
+        if a:
+            assert_type(x, int | None)
+    inner()
+
+x: int | None = None
+if flag:
+    x = 3
+change_global()
+if flag:
+    assert_type(x, int | None)
+"#,
+);
+
+testcase!(
+    bug = "Assignments in implicit else branches are not tracked",
+    test_guarded_assignment_implicit_else,
+    r#"
+from typing import assert_type
+
+def implicit_else(a: bool):
+    x: int | None = None
+    if a:
+        x = 3
+    if not a:
+        assert_type(x, int | None)
+
+def explicit_else(a: bool):
+    x: int | None = None
+    if a:
+        x = 3
+    else:
+        x = None
+    if not a:
+        assert_type(x, None)
+"#,
+);
+
+testcase!(
+    test_guarded_assignment_invalidation,
+    r#"
+from typing import Literal, assert_type
+
+def assigned(a: bool):
+    x: int | str = "before"
+    if a:
+        x = 3
+    x = "after"
+    if a:
+        assert_type(x, Literal["after"])
+
+def conditional_assignment(a: bool, b: bool):
+    x: int | None = None
+    if a:
+        x = 3
+    if b:
+        x = None
+    if a:
+        assert_type(x, int | None)
+
+def conditional_guard_write(a: bool, b: bool):
+    x: int | None = None
+    if a:
+        x = 3
+    if b:
+        a = True
+    if a:
+        assert_type(x, int | None)
+
+def conditional_guarded_assignment(a: bool, b: bool):
+    x: int | None = None
+    if a:
+        x = 3
+    if b:
+        if a:
+            x = 4
+    if a:
+        assert_type(x, int | None)
+
+def sibling_write(a: bool):
+    x: int | None = None
+    if a:
+        x = 3
+    else:
+        a = True
+    if a:
+        assert_type(x, int | None)
+
+def loop_boundary(a: bool, items: list[int]):
+    x: int | None = None
+    if a:
+        x = 3
+    for _ in items:
+        if a:
+            assert_type(x, int | None)
+    if a:
+        assert_type(x, int | None)
+
+def exception_boundary(a: bool):
+    x: int | None = None
+    if a:
+        x = 3
+    try:
+        if a:
+            assert_type(x, int | None)
+    except Exception:
+        pass
+
+def deleted(a: bool):
+    if a:
+        x = 3
+    del x  # E: `x` may be uninitialized
+    if a:
+        print(x)  # E: `x` is uninitialized
 "#,
 );
 
@@ -341,13 +889,15 @@ def false_branch(a: bool):
     if not a:
         print(x)
 
-def no_type_narrowing(a: bool):
+def branch_types(a: bool):
     if a:
         x = 1
     else:
         x = "other"
     if a:
-        assert_type(x, Literal[1, "other"])
+        assert_type(x, Literal[1])
+    else:
+        assert_type(x, Literal["other"])
 "#,
 );
 
@@ -1028,7 +1578,7 @@ def break_materialized_narrow(x: int | None, y: int | None):
         finally:
             y = None
     if x is None:
-        assert_type(y, int | None)
+        assert_type(y, None)
         return y + 1  # E: `+` is not supported between `None` and `Literal[1]`
 
 def continue_write(x: int | None, y: int | None):
@@ -1131,7 +1681,7 @@ def before_try(x: int | None, y: int | None):
             break
         finally:
             y = None
-    assert_type(y, int | None)
+    assert_type(y, None)
     return y + 1  # E: `+` is not supported between `None` and `Literal[1]`
 
 def alias_before_try(x: int | None, y: int | None):
@@ -1144,7 +1694,7 @@ def alias_before_try(x: int | None, y: int | None):
             break
         finally:
             z = None
-    assert_type(z, int | None)
+    assert_type(z, None)
     return z + 1  # E: `+` is not supported between `None` and `Literal[1]`
 "#,
 );
@@ -1165,7 +1715,7 @@ def f(x: int | None, y: int | None):
                 break
             finally:
                 z = None
-        assert_type(z, int | None)
+        assert_type(z, None)
         result = z + 1  # E: `+` is not supported between `None` and `Literal[1]`
 "#,
 );
@@ -1201,7 +1751,7 @@ def after_class(x: int | None, y: int | None):
 );
 
 testcase!(
-    bug = "Exception paths can lose writes to ordinary and relation-derived narrows.",
+    bug = "Suppressed exception paths can lose writes to ordinary and relation-derived narrows.",
     test_none_relations_shared_exception_flow_limit,
     r#"
 from contextlib import suppress
@@ -1214,8 +1764,8 @@ def ordinary_except(y: int | None, flag: bool):
             y = None
             raise ValueError()
     except ValueError:
-        assert_type(y, int)
-        return y + 1
+        assert_type(y, int | None)
+        return y + 1  # E: `+` is not supported between `None` and `Literal[1]`
 
 def related_except(x: int | None, y: int | None, flag: bool):
     if x is None and y is None:
@@ -1226,8 +1776,8 @@ def related_except(x: int | None, y: int | None, flag: bool):
             y = None
             raise ValueError()
     except ValueError:
-        assert_type(y, int)
-        return y + 1
+        assert_type(y, int | None)
+        return y + 1  # E: `+` is not supported between `None` and `Literal[1]`
 
 def ordinary_with(y: int | None, flag: bool):
     assert y is not None
@@ -1315,6 +1865,7 @@ testcase!(
 from typing import assert_type, Literal
 
 try:
+    int()
     x = 1
 except:
     x = 2
@@ -1470,7 +2021,7 @@ class Exception1(Exception): pass
 class Exception2(Exception): pass
 
 try:
-    pass
+    int()
 except* int as e1:  # E: Invalid exception class
     reveal_type(e1)  # E: revealed type: ExceptionGroup[int]
 except* Exception as e2:
@@ -1479,19 +2030,35 @@ except* Exception as e2:
 # Each of the remaining clauses catches a subclass of `Exception`, so they need their
 # own `try` statements to stay reachable.
 try:
-    pass
+    int()
 except* ExceptionGroup as e3:  # E: Exception handler annotation in `except*` clause may not extend `BaseExceptionGroup`
     assert_type(e3, ExceptionGroup[ExceptionGroup])
 
 try:
-    pass
+    int()
 except* (Exception1, Exception2) as e4:
     assert_type(e4, ExceptionGroup[Exception1 | Exception2])
 
 try:
-    pass
+    int()
 except* Exception1 as e5:
     assert_type(e5, ExceptionGroup[Exception1])
+"#,
+);
+
+// A `try` body with no raise point reaches none of its handlers, so a handler is unreachable code,
+// which is checked only for name errors.
+testcase!(
+    test_handler_of_body_without_raise_point_is_unreachable,
+    r#"
+from typing import reveal_type
+
+try:
+    pass
+except Exception as e:
+    reveal_type(e)
+    x: int = "s"
+    undefined_name  # E: Could not find name `undefined_name`
 "#,
 );
 
@@ -1758,6 +2325,7 @@ testcase!(
 from typing import assert_type, Literal
 
 try:
+    int()
     x = 1
 except:
     x = 2
@@ -1781,6 +2349,486 @@ finally:
     x = 3
 
 assert_type(x, Literal[3])
+"#,
+);
+
+testcase!(
+    test_try_handler_sees_states_at_raise_points,
+    r#"
+from typing import Literal, assert_type
+
+def may_fail() -> None: ...
+
+def f() -> None:
+    state = 0
+    try:
+        may_fail()
+        may_fail()
+        state = "changed"
+        may_fail()
+        state = "unseen"
+    except Exception:
+        assert_type(state, Literal[0, "changed"])
+"#,
+);
+
+// Storing a literal, a set local or a display of those, an identity test, `not`, `and` and `or`
+// over those, and iterating a display of literals cannot raise. The handler is then dead for
+// types, but it is not reported as unreachable: an asynchronous exception could still run it.
+testcase!(
+    test_try_operations_that_cannot_raise,
+    r#"
+from typing import Literal, assert_type
+
+def f(value: int | None) -> None:
+    state = 0
+    try:
+        state = 1
+        pair = (state, "label")
+        if value is None:
+            state = 2
+        if not (value is None) and True:
+            state = 3
+        for _ in [0, 1]:
+            state = 4
+    except Exception:
+        state = 5
+    assert_type(state, Literal[4])
+"#,
+);
+
+testcase!(
+    test_try_operations_that_may_raise,
+    r#"
+from typing import Literal, assert_type
+
+class Holder:
+    value: int
+
+def truth(flag: object) -> None:
+    state = 0
+    try:
+        if flag:
+            state = 1
+    except Exception:
+        assert_type(state, Literal[0])
+
+def attribute(holder: Holder) -> None:
+    state = 0
+    try:
+        state = holder.value
+    except Exception:
+        assert_type(state, Literal[0])
+
+def subscript(items: dict[str, int]) -> None:
+    state = 0
+    try:
+        state = items["key"]
+    except KeyError:
+        assert_type(state, Literal[0])
+
+def builtin() -> None:
+    try:
+        RecursionError
+    except NameError:
+        pass
+"#,
+);
+
+testcase!(
+    test_try_failed_assertion_carries_negated_test,
+    r#"
+from typing import assert_type
+
+def f(value: int | None) -> None:
+    try:
+        assert value is not None
+    except AssertionError:
+        assert_type(value, None)
+"#,
+);
+
+testcase!(
+    test_try_import_binds_earlier_names_before_later_one_fails,
+    r#"
+try:
+    import os, sys
+except ImportError:
+    os  # E: `os` may be uninitialized
+    sys  # E: `sys` is uninitialized
+    os = sys = None
+"#,
+);
+
+testcase!(
+    test_try_nested_function_body_does_not_raise_into_try,
+    r#"
+from typing import Literal, assert_type
+
+def may_fail() -> None: ...
+
+def f() -> None:
+    state = 0
+    try:
+        def helper() -> None:
+            may_fail()
+        state = 1
+    except Exception:
+        assert_type(state, Literal[0])
+"#,
+);
+
+testcase!(
+    test_try_implicit_raise_points,
+    r#"
+from typing import Literal, assert_type
+
+def loop(items: list[int]) -> None:
+    state = 0
+    try:
+        for _ in items:
+            state = 1
+    except Exception:
+        assert_type(state, Literal[0, 1])
+
+def retest(flag: object) -> None:
+    state = 0
+    try:
+        while flag:
+            state = 1
+    except Exception:
+        assert_type(state, Literal[0, 1])
+
+def exit() -> None:
+    state = 0
+    try:
+        with open("data.txt"):
+            state = 1
+    except Exception:
+        assert_type(state, Literal[0, 1])
+"#,
+);
+
+testcase!(
+    test_try_finally_sees_raise_points,
+    r#"
+from typing import assert_type
+
+def make_dir() -> str: ...
+def use(path: str) -> None: ...
+
+def f() -> None:
+    tmpdir = None
+    try:
+        tmpdir = make_dir()
+        use(tmpdir)
+    finally:
+        assert_type(tmpdir, str | None)
+    assert_type(tmpdir, str)
+"#,
+);
+
+testcase!(
+    test_try_outer_handler_sees_inner_finally,
+    r#"
+from typing import Literal, assert_type
+
+def may_fail() -> None: ...
+
+def f() -> None:
+    state = 0
+    try:
+        try:
+            state = 1
+            may_fail()
+        finally:
+            state = 2
+    except Exception:
+        assert_type(state, Literal[2])
+"#,
+);
+
+// https://github.com/pyrefly-org/pyrefly/issues/2845
+testcase!(
+    test_try_finally_preserves_pre_try_possibility_from_terminating_except,
+    r#"
+from typing import assert_type
+
+def something_that_might_throw() -> None:
+    raise Exception()
+
+class Thing:
+    def something(self) -> None:
+        pass
+
+def blah() -> None:
+    x = None
+    try:
+        something_that_might_throw()
+        if x is None:
+            x = Thing()
+    except Exception:
+        raise
+    finally:
+        assert_type(x, Thing | None)
+        x.something()  # E: Object of class `NoneType` has no attribute `something`
+
+def without_handler() -> None:
+    x = None
+    try:
+        something_that_might_throw()
+        if x is None:
+            x = Thing()
+    finally:
+        assert_type(x, Thing | None)
+        x.something()  # E: Object of class `NoneType` has no attribute `something`
+    assert_type(x, Thing)
+"#,
+);
+
+testcase!(
+    test_try_finally_implicit_exception_flows,
+    r#"
+from typing import Literal, assert_type
+
+def may_raise() -> None: ...
+
+def intermediate_assignment() -> None:
+    x = None
+    try:
+        x = 1
+        may_raise()
+        x = "done"
+    finally:
+        assert_type(x, Literal[1, "done"])
+    assert_type(x, Literal["done"])
+
+def attribute_access(obj: object) -> None:
+    x = None
+    try:
+        x = 1
+        obj.__class__
+        x = "done"
+    finally:
+        assert_type(x, Literal[1, "done"])
+
+def subscript_access(values: list[int]) -> None:
+    x = None
+    try:
+        x = 1
+        values[0]
+        x = "done"
+    finally:
+        assert_type(x, Literal[1, "done"])
+
+def argument_evaluation() -> None:
+    x = 0
+    try:
+        (x := 1, may_raise(), x := 2)
+    finally:
+        assert_type(x, Literal[1, 2])
+
+def non_raising_assignment() -> None:
+    x = None
+    try:
+        x = 1
+    finally:
+        assert_type(x, Literal[1])
+
+def nested_finally() -> None:
+    x = None
+    try:
+        try:
+            x = 1
+            may_raise()
+            x = "done"
+        finally:
+            assert_type(x, Literal[1, "done"])
+    finally:
+        assert_type(x, Literal[1, "done"])
+    assert_type(x, Literal["done"])
+
+def deferred_function() -> None:
+    x = None
+    try:
+        def inner() -> None:
+            may_raise()
+        x = 1
+    finally:
+        assert_type(x, Literal[1])
+
+def cleanup_assignment() -> None:
+    x = None
+    try:
+        may_raise()
+        x = 1
+    finally:
+        assert_type(x, Literal[1] | None)
+        x = 2
+    assert_type(x, Literal[2])
+"#,
+);
+
+testcase!(
+    test_try_finally_reads_name_bound_in_body,
+    r#"
+class Lock:
+    held: "Lock"
+    def release(self) -> None: ...
+
+def acquire() -> Lock: ...
+
+def call_first() -> None:
+    try:
+        lock = acquire()
+    finally:
+        lock.release()  # E: `lock` may be uninitialized
+
+# Reading an attribute or a global may raise, but that alone does not make a name possibly unset:
+# the name is taken as set unless such a read is the only way into the block.
+def attribute_first(owner: Lock) -> None:
+    try:
+        lock = owner.held
+    finally:
+        lock.release()
+
+def attribute_only(owner: Lock) -> None:
+    try:
+        lock = owner.held
+    except AttributeError:
+        lock.release()  # E: `lock` is uninitialized
+
+def global_first() -> None:
+    try:
+        lock = GLOBAL_LOCK
+    finally:
+        lock.release()
+
+def global_only() -> None:
+    try:
+        lock = GLOBAL_LOCK
+    except NameError:
+        lock.release()  # E: `lock` is uninitialized
+
+GLOBAL_LOCK = Lock()
+
+def literal_first() -> None:
+    try:
+        count = 0
+    finally:
+        print(count)
+"#,
+);
+
+// A `break` or a `continue` runs the `finally` bodies it leaves before it reaches its loop, so the
+// loop sees the names as those bodies leave them, and nothing from a jump whose `finally` body does
+// not finish.
+testcase!(
+    test_loop_jumps_reach_loop_after_finally,
+    r#"
+from typing import Literal, assert_type
+
+def on_break(items: list[int]) -> None:
+    state = 0
+    for _ in items:
+        try:
+            state = 1
+            break
+        finally:
+            state = 2
+    assert_type(state, Literal[0, 2])
+
+def on_continue(items: list[int]) -> None:
+    state = 0
+    for _ in items:
+        assert_type(state, Literal[0, 2])
+        try:
+            state = 1
+            continue
+        finally:
+            state = 2
+
+def finally_raises(items: list[int]) -> None:
+    state = 0
+    for _ in items:
+        try:
+            state = 1
+            break
+        finally:
+            raise ValueError()
+    assert_type(state, Literal[0])
+"#,
+);
+
+// A `finally` body that only writes attributes or items of a name leaves the name's value alone on
+// every path through it: a `break` or a `continue` reaches its loop with the value it had, as the
+// path that reaches the end of the statement does, without the narrows of what the body wrote.
+// An exception that ran the body reaches an enclosing handler through the body's own writes too,
+// which see the value at the body's start, the join of every path into it.
+testcase!(
+    test_jumps_through_finally_that_writes_facets_keep_their_values,
+    r#"
+from collections import defaultdict
+from typing import assert_type
+
+class A:
+    attr: int | None = 0
+
+class B:
+    attr: int | None = 0
+
+class C:
+    attr: int | None = 0
+
+def risky() -> None: ...
+
+def break_through(c: bool) -> None:
+    while True:
+        x = A()
+        try:
+            if c:
+                x = B()
+                break
+        finally:
+            x.attr = 1
+    assert_type(x, B)
+
+def continue_through(c: bool, items: list[int]) -> None:
+    x = C()
+    for _ in items:
+        assert_type(x, B | C)
+        x = A()
+        try:
+            if c:
+                x = B()
+                continue
+        finally:
+            x.attr = 1
+        x = C()
+
+def item_write(c: bool) -> None:
+    while True:
+        d: dict[str, int] = {}
+        try:
+            if c:
+                d = defaultdict(int)
+                break
+        finally:
+            d["k"] = 1
+    assert_type(d, defaultdict[str, int])
+
+def raised_through(b: B, c: C) -> None:
+    x = b
+    try:
+        try:
+            x.attr = None
+            risky()
+            x = c
+        finally:
+            x.attr = 1
+    except Exception:
+        assert_type(x, B | C)
+        assert_type(x.attr, int | None)
 "#,
 );
 
@@ -1845,6 +2893,7 @@ def handler_returns() -> None:
     x = 1
     try:
         x = 2
+        int()
     except ValueError:
         x = 3
         return
@@ -1985,32 +3034,34 @@ def f(y: int | None, flag: bool) -> None:
 "#,
 );
 
+// Flows that reach the `finally` body only with `x` bound: one whose handler binds it before
+// anything in the `try` body may raise, and the normal paths around an inner `finally` body.
 testcase!(
     test_finally_flows_that_do_not_leave_try,
     r#"
-from contextlib import suppress
-
-def caught_by_own_handler() -> None:
+def bound_before_own_handler_runs() -> None:
     try:
+        x = 1
         raise ValueError()
     except ValueError:
-        x = 1
+        x = 2
     finally:
         print(x)
 
-def caught_by_inner_handler() -> None:
+def bound_before_inner_handler_runs() -> None:
     try:
+        x = 1
         try:
             raise ValueError()
         except ValueError:
-            x = 1
+            x = 2
     finally:
         print(x)
 
-def inner_normal_path(flag: bool) -> None:
+def inner_normal_path(flag: bool | None) -> None:
     try:
         try:
-            if flag:
+            if flag is None:
                 x = 1
                 return
         finally:
@@ -2028,6 +3079,45 @@ def name_not_assigned_in_finally(flag: bool) -> int:
         if flag:
             print(flag)
     return sent
+"#,
+);
+
+// The handlers of a `try` statement do not tell which exceptions they catch, so an exception that
+// one of them catches may also reach the `finally` body as it was raised, before the handler ran.
+// So may testing a condition, and a context manager does not suppress its own failed entry.
+testcase!(
+    test_finally_sees_raise_caught_or_suppressed_inside_try,
+    r#"
+from contextlib import suppress
+
+def caught_by_own_handler() -> None:
+    try:
+        raise ValueError()
+    except ValueError:
+        x = 1
+    finally:
+        print(x)  # E: `x` may be uninitialized
+
+def caught_by_inner_handler() -> None:
+    try:
+        try:
+            raise ValueError()
+        except ValueError:
+            x = 1
+    finally:
+        print(x)  # E: `x` may be uninitialized
+
+def inner_normal_path(flag: bool) -> None:
+    try:
+        try:
+            if flag:
+                x = 1
+                return
+        finally:
+            pass
+        x = 2
+    finally:
+        print(x)  # E: `x` may be uninitialized
 
 def suppressed_by_context_manager() -> None:
     try:
@@ -2035,7 +3125,7 @@ def suppressed_by_context_manager() -> None:
             raise ValueError()
         x = 1
     finally:
-        print(x)
+        print(x)  # E: `x` may be uninitialized
 "#,
 );
 
@@ -2068,8 +3158,8 @@ def raises_in_else(flag: bool) -> None:
 def break_inside_statement(flag: bool) -> None:
     x = 1
     try:
-        for _ in range(3):
-            if flag:
+        for _ in [0, 1, 2]:
+            if flag is True:
                 break
         x = 2
     finally:
@@ -3109,11 +4199,11 @@ testcase!(
     test_implicit_bool_literal_conditions,
     implicit_bool_env(),
     r#"
-if 0:
+if 0:  # E: Implicit conversion of `Literal[0]` to `bool` is not allowed # E: Integer literal used as condition
     ...  # E: This code is unreachable
 if 1:  # E: Implicit conversion of `Literal[1]` to `bool` is not allowed # E: Integer literal used as condition
     ...
-if []:
+if []:  # E: Implicit conversion of `list[@_]` to `bool` is not allowed
     ...  # E: This code is unreachable
 if [1]:  # E: Implicit conversion of `list[int]` to `bool` is not allowed
     ...
@@ -3601,6 +4691,17 @@ def f(v):
         print(value)  # E: This code is unreachable
     else:
         print(value)  # E: `value` is uninitialized
+    "#,
+);
+
+// An operand after one that always decides a test never runs, so neither does its walrus.
+testcase!(
+    test_walrus_after_deciding_operand,
+    r#"
+def f(v):
+    if True or (c := v):
+        pass
+    print(c)  # E: `c` is uninitialized
     "#,
 );
 
@@ -5531,14 +6632,10 @@ def f() -> None:
 // `Literal[False]`, `None`, or `Never` only by inference from an unannotated assignment or by
 // flow narrowing, and each is live at runtime.
 //
-// `flag_raised_in_try` is the case that reached us from the field, and it is the sharpest of
-// them: its narrowed value is not merely imprecise but wrong. An `except` handler is given
-// the state from before the `try` body, so `created` reads as `Literal[False]` even though
-// the exception can only have come from after it was set — see
-// `test_except_handler_narrows_to_state_before_try` in `narrow.rs`. Correcting that
-// narrowing will not make this case redundant. It stands for a branch whose test the flow
-// believes is settled while it is live at runtime, which this check must respect however
-// the value was arrived at.
+// `flag_raised_in_try` is the case that reached us from the field. Its handler sees `created`
+// as it is where the body raises (see `test_except_handler_sees_state_where_body_raises` in
+// `narrow.rs`); it stands for a branch whose test the flow could believe settled while it is
+// live at runtime, which this check must respect however the value was arrived at.
 testcase!(
     test_no_report_for_test_values_only_inference_settles,
     r#"
@@ -7678,5 +8775,305 @@ def nested_or(a: bool, b: bool) -> None:
     ok = a and (b or (y := 1))
     if ok:
         print(y)  # E: `y` may be uninitialized
+"#,
+);
+
+// Every narrow applies after a read of the name it narrows on the same path, which reports the
+// name if it may be unset and counts it as initialized from then on, so the narrow itself never
+// needs to check initialization.
+testcase!(
+    test_narrows_of_possibly_unset_names_follow_their_reads,
+    r#"
+from typing import assert_type
+
+def foo() -> bool: ...
+
+def test_narrow(c: bool, y: int | None) -> None:
+    if c:
+        x = y
+    if x is not None:  # E: `x` may be uninitialized
+        assert_type(x, int)
+    else:
+        assert_type(x, None)
+
+def operand_narrow(c: bool, y: int | None) -> None:
+    if c:
+        x = y
+    if foo() or x is None:  # E: `x` may be uninitialized
+        return
+    assert_type(x, int)
+
+def stored_condition_narrow(c: bool, y: int | None) -> None:
+    if c:
+        x = y
+    ok = x is not None  # E: `x` may be uninitialized
+    if ok:
+        assert_type(x, int)
+
+def implied_narrow(c: bool, y: int | None, z: int | None) -> None:
+    if c:
+        x = y
+    if x is None and z is None:  # E: `x` may be uninitialized
+        return
+    if x is None:
+        assert_type(z, int)
+
+def pattern_narrow(c: bool, y: int | str) -> None:
+    if c:
+        x = y
+    match x:  # E: `x` may be uninitialized
+        case int():
+            assert_type(x, int)
+        case _:
+            assert_type(x, str)
+
+def comprehension_narrow(c: bool, y: int | None, zs: list[int]) -> None:
+    if c:
+        x = y
+    print([assert_type(x, int) for _ in zs if x is not None])  # E: `x` may be uninitialized
+
+def fall_through_narrow(c: bool, y: int | None) -> None:
+    if c:
+        x = y
+    if foo():
+        return
+    elif x is None:  # E: `x` may be uninitialized
+        return
+    assert_type(x, int)
+"#,
+);
+
+// A join leaves out a branch that does not reach it, such as one that ends in a `NoReturn` call,
+// and a value whose type is `Never`, such as one narrowed to `Never`. The attributes and items
+// that the branch left wrote are the join's, whether the base narrowed them or not.
+testcase!(
+    test_join_leaves_out_dead_branches,
+    r#"
+from typing import Literal, NoReturn, assert_type
+
+class A: ...
+class B: ...
+
+def stop() -> NoReturn: ...
+
+def no_return_branch(x: A | B, flag: bool) -> None:
+    y = x
+    if flag:
+        y = None
+        stop()
+    assert_type(y, A | B)
+
+def exhaustive_match(x: A | B) -> None:
+    y = None
+    match x:
+        case A():
+            y = 1
+        case B():
+            y = "s"
+    assert_type(y, Literal["s", 1])
+
+def never_branch(x: A) -> None:
+    y = None
+    if isinstance(x, A):
+        y = 1
+    else:
+        y = x
+    assert_type(y, Literal[1])
+
+class C:
+    x: int | None
+
+def attribute_written_on_branch_left(o: C, flag: bool) -> None:
+    if flag:
+        o.x = None
+        stop()
+    else:
+        o.x = 1
+    assert_type(o.x, Literal[1])
+
+def attribute_narrowed_by_base(o: C, flag: bool) -> None:
+    o.x = 1
+    if flag:
+        o.x = None
+        stop()
+    assert_type(o.x, Literal[1])
+
+def item_written_on_branch_left(d: dict[str, int | None], flag: bool) -> None:
+    if flag:
+        d["k"] = None
+        stop()
+    else:
+        d["k"] = 1
+    assert_type(d["k"], Literal[1])
+
+def item_narrowed_by_base(d: dict[str, int | None], flag: bool) -> None:
+    d["k"] = 1
+    if flag:
+        d["k"] = None
+        stop()
+    assert_type(d["k"], Literal[1])
+    "#,
+);
+
+// https://github.com/pyrefly-org/pyrefly/issues/5763
+testcase!(
+    test_walrus_in_later_and_operand_keeps_earlier_narrow,
+    r#"
+from typing import assert_type
+
+class C: ...
+def find() -> C | None: ...
+
+def f(flag: bool) -> None:
+    c = find()
+    if c is None:
+        return
+    if flag and (c := find()) is None:
+        return
+    assert_type(c, C)
+    "#,
+);
+
+// A comprehension or a class body reads a name of the function around it as the function holds it
+// wherever its own flow has no value for the name, so the branches of a test in it that do not
+// read the name leave it as initialized as the function does. A read that reports the name, or
+// that the function's solve-time check decides, counts on its own path only.
+testcase!(
+    test_bool_op_in_nested_scope_keeps_enclosing_initialization,
+    r#"
+from typing import NoReturn, assert_type
+
+def stop() -> NoReturn: ...
+
+def or_of_and(c: bool, rest: list[int]) -> None:
+    if c:
+        s = {1}
+    else:
+        stop()
+    [assert_type(s, set[int]) for r in rest if (r and r in s) or r in s]
+
+def and_of_or(c: bool, rest: list[int]) -> None:
+    if c:
+        s = {1}
+    else:
+        stop()
+    [r for r in rest if (r or r in s) and r in s]
+
+def in_element(c: bool, rest: list[int]) -> None:
+    if c:
+        s = {1}
+    else:
+        stop()
+    [(r and r in s) or r in s for r in rest]
+
+def conditional_expression(c: bool, rest: list[int]) -> None:
+    if c:
+        s = {1}
+    else:
+        stop()
+    [r for r in rest if (r in s if r else 0) or r in s]
+
+def nested_comprehension(c: bool, rest: list[int], xs: list[int]) -> None:
+    if c:
+        s = {1}
+    else:
+        stop()
+    [[r for r in rest if (r and r in s) or r in s] for _ in xs]
+
+def class_body(c: bool, d: bool) -> None:
+    if c:
+        s = {1}
+    else:
+        stop()
+    class A:
+        x = (c and 1 in s) or 2 in s
+        if d:
+            y = 3 in s
+        z = 4 in s
+
+def possibly_unset(c: bool, rest: list[int]) -> None:
+    if c:
+        s = {1}
+    [r for r in rest if (r and r in s) or r in s]  # E: `s` may be uninitialized  # E: `s` may be uninitialized
+
+def unset(rest: list[int]) -> None:
+    s: set[int]
+    [r for r in rest if (r and r in s) or r in s]  # E: `s` is uninitialized  # E: `s` may be uninitialized
+
+def possibly_unset_in_class_body(c: bool, d: bool) -> None:
+    if c:
+        s = {1}
+    class A:
+        if d:
+            y = 1 in s  # E: `s` may be uninitialized
+        z = 2 in s  # E: `s` may be uninitialized
+"#,
+);
+
+// A comprehension or a class body in a function reads a local of the function that the function
+// has not bound yet as unset, whatever a module-level name of the same name holds: the read stops
+// at the function, which owns the name, and so does the initialization that a branch without a
+// value of its own takes. A class body's own name, and a read in a nested function, which is
+// deferred, find the name bound, unless nothing reachable binds it in the function that owns it.
+testcase!(
+    test_bool_op_in_nested_scope_reads_owner_of_name,
+    r#"
+import sys
+
+s = {1}
+
+def comprehension(rest: list[int]) -> None:
+    [r for r in rest if (r and r in s) or r in s]  # E: `s` is uninitialized  # E: `s` may be uninitialized
+    s = {2}
+
+def comprehension_without_global(rest: list[int]) -> None:
+    [r for r in rest if (r and r in t) or r in t]  # E: `t` is uninitialized  # E: `t` may be uninitialized
+    t = {2}
+
+def class_body(c: bool) -> None:
+    class A:
+        x = c or s  # E: `s` is uninitialized
+        y = c in s  # E: `s` may be uninitialized
+    s = {3}
+
+def class_body_if(d: bool) -> None:
+    class A:
+        if d:
+            y = 1 in s  # E: `s` is uninitialized
+        z = 2 in s  # E: `s` may be uninitialized
+    s = {3}
+
+def class_owns(c: bool) -> None:
+    class A:
+        x = (c and 1 in s) or 2 in s
+        s = {2}
+
+def nested_function(rest: list[int]) -> None:
+    def inner() -> None:
+        [r for r in rest if (r and r in s) or r in s]
+    s = {2}
+    inner()
+
+def nested_function_without_global(rest: list[int]) -> None:
+    def inner() -> None:
+        [r for r in rest if (r and r in v) or r in v]
+    v = {2}
+    inner()
+
+def nested_function_of_unbound_local(rest: list[int]) -> None:
+    if sys.version_info < (3, 0):
+        w = {1}
+    def inner() -> None:
+        [r for r in rest if (r and r in w) or r in w]  # E: `w` is uninitialized  # E: `w` may be uninitialized
+
+def nested_function_of_nonlocal_never_bound(rest: list[int]) -> None:
+    if sys.version_info < (3, 0):
+        x = {1}
+    def middle() -> None:
+        nonlocal x
+        def inner() -> None:
+            [r for r in rest if (r and r in x) or r in x]  # E: `x` is uninitialized  # E: `x` may be uninitialized
+        inner()
+    middle()
 "#,
 );

@@ -39,6 +39,7 @@ use pyrefly_types::globals::ImplicitGlobal;
 use pyrefly_types::heap::TypeHeap;
 use pyrefly_types::quantified::AnchorIndex;
 use pyrefly_types::quantified::Quantified;
+use pyrefly_types::quantified::QuantifiedAnchor;
 use pyrefly_types::quantified::QuantifiedIdentity;
 use pyrefly_types::quantified::QuantifiedKind;
 use pyrefly_types::quantified::TParamDecl;
@@ -81,7 +82,6 @@ use ruff_text_size::TextRange;
 use ruff_text_size::TextSize;
 use starlark_map::small_map::SmallMap;
 use starlark_map::small_set::SmallSet;
-use vec1::Vec1;
 
 use crate::alt::class::class_field::ClassField;
 use crate::alt::class::variance_inference::VarianceMap;
@@ -96,11 +96,10 @@ use crate::alt::types::class_metadata::ClassSynthesizedFields;
 use crate::alt::types::class_metadata::DjangoReverseRelationIndex;
 use crate::alt::types::decorated_function::Decorator;
 use crate::alt::types::decorated_function::UndecoratedFunction;
-use crate::alt::types::legacy_lookup::LegacyTypeParameterLookup;
+use crate::alt::types::legacy_lookup::LegacyTypeParams;
 use crate::alt::types::yields::YieldFromResult;
 use crate::alt::types::yields::YieldResult;
 use crate::binding::base_class::BaseClass;
-use crate::binding::base_class::BaseClassGeneric;
 use crate::binding::bindings::BindingEntry;
 use crate::binding::bindings::BindingTable;
 use crate::binding::bindings::Bindings;
@@ -142,7 +141,7 @@ assert_bytes!(KeyDjangoRelations, 0);
 assert_bytes!(KeyClassMro, 8);
 assert_bytes!(KeyClassDisjointBase, 8);
 assert_bytes!(KeyAbstractClassCheck, 8);
-assert_words!(KeyLegacyTypeParam, 1);
+assert_words!(KeyLegacyTypeParams, 1);
 assert_words!(KeyYield, 1);
 assert_words!(KeyYieldFrom, 1);
 assert_words!(KeyDecorator, 1);
@@ -154,7 +153,7 @@ assert_words!(BindingExpect, 8);
 assert_words!(BindingTypeAlias, 6);
 assert_words!(BindingAnnotation, 11);
 assert_words!(BindingClass, 10);
-assert_words!(BindingTParams, 9);
+assert_words!(BindingTParams, 6);
 assert_words!(BindingClassBaseType, 3);
 assert_words!(BindingClassMetadata, 11);
 assert_words!(BindingDjangoRelations, 2);
@@ -164,13 +163,13 @@ assert_bytes!(BindingClassDisjointBase, 4);
 assert_bytes!(BindingAbstractClassCheck, 4);
 assert_words!(BindingClassField, 11);
 assert_words!(BindingClassSynthesizedFields, 2);
-assert_bytes!(BindingLegacyTypeParam, 40);
+assert_bytes!(BindingLegacyTypeParams, 48);
 assert_words!(BindingYield, 4);
 assert_words!(BindingYieldFrom, 4);
 assert_bytes!(ReadEntry, 8);
 assert_words!(BindingDecorator, 10);
 assert_bytes!(BindingDecoratedFunction, 24);
-assert_words!(BindingUndecoratedFunction, 16);
+assert_words!(BindingUndecoratedFunction, 15);
 
 #[derive(Clone, Dupe, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum AnyIdx {
@@ -199,7 +198,7 @@ pub(crate) enum AnyIdx {
     KeyClassMro(Idx<KeyClassMro>),
     KeyClassDisjointBase(Idx<KeyClassDisjointBase>),
     KeyAbstractClassCheck(Idx<KeyAbstractClassCheck>),
-    KeyLegacyTypeParam(Idx<KeyLegacyTypeParam>),
+    KeyLegacyTypeParams(Idx<KeyLegacyTypeParams>),
     KeyYield(Idx<KeyYield>),
     KeyYieldFrom(Idx<KeyYieldFrom>),
 }
@@ -277,8 +276,8 @@ macro_rules! dispatch_anyidx {
             AnyIdx::KeyAbstractClassCheck(idx) => {
                 $self.$method::<$crate::binding::binding::KeyAbstractClassCheck>(*idx)
             }
-            AnyIdx::KeyLegacyTypeParam(idx) => {
-                $self.$method::<$crate::binding::binding::KeyLegacyTypeParam>(*idx)
+            AnyIdx::KeyLegacyTypeParams(idx) => {
+                $self.$method::<$crate::binding::binding::KeyLegacyTypeParams>(*idx)
             }
             AnyIdx::KeyTParamRestriction(idx) => {
                 $self.$method::<$crate::binding::binding::KeyTParamRestriction>(*idx)
@@ -362,8 +361,8 @@ macro_rules! dispatch_anyidx {
             AnyIdx::KeyAbstractClassCheck(idx) => {
                 $self.$method::<$crate::binding::binding::KeyAbstractClassCheck>(*idx, $($args),+)
             }
-            AnyIdx::KeyLegacyTypeParam(idx) => {
-                $self.$method::<$crate::binding::binding::KeyLegacyTypeParam>(*idx, $($args),+)
+            AnyIdx::KeyLegacyTypeParams(idx) => {
+                $self.$method::<$crate::binding::binding::KeyLegacyTypeParams>(*idx, $($args),+)
             }
             AnyIdx::KeyTParamRestriction(idx) => {
                 $self.$method::<$crate::binding::binding::KeyTParamRestriction>(*idx, $($args),+)
@@ -418,7 +417,7 @@ impl DisplayWith<Bindings> for AnyIdx {
             Self::KeyClassMro(idx) => write!(f, "{}", ctx.display(*idx)),
             Self::KeyClassDisjointBase(idx) => write!(f, "{}", ctx.display(*idx)),
             Self::KeyAbstractClassCheck(idx) => write!(f, "{}", ctx.display(*idx)),
-            Self::KeyLegacyTypeParam(idx) => write!(f, "{}", ctx.display(*idx)),
+            Self::KeyLegacyTypeParams(idx) => write!(f, "{}", ctx.display(*idx)),
             Self::KeyYield(idx) => write!(f, "{}", ctx.display(*idx)),
             Self::KeyYieldFrom(idx) => write!(f, "{}", ctx.display(*idx)),
         }
@@ -837,11 +836,11 @@ impl Keyed for KeyTParamVariance {
     }
 }
 impl Exported for KeyTParamVariance {}
-impl Keyed for KeyLegacyTypeParam {
-    type Value = BindingLegacyTypeParam;
-    type Answer = LegacyTypeParameterLookup;
+impl Keyed for KeyLegacyTypeParams {
+    type Value = BindingLegacyTypeParams;
+    type Answer = LegacyTypeParams;
     fn to_anyidx(idx: Idx<Self>) -> AnyIdx {
-        AnyIdx::KeyLegacyTypeParam(idx)
+        AnyIdx::KeyLegacyTypeParams(idx)
     }
     range_with!(|idx, bindings| bindings.idx_to_key(idx).range());
 }
@@ -917,15 +916,30 @@ pub(crate) enum Key {
     ModuleAlias(Box<(Name, TextRange)>),
     /// I am an implicit module-level global variable like `__file__` or `__doc__`.
     ImplicitGlobal(Box<Name>),
+    /// In the module beneath a partial shape-stub file, I am the partial file's definition of a name
+    /// that this module also defines at this location. Reads of the name in this module see me, but
+    /// the module still exports its own definition.
+    OverlayImport(Box<(Name, TextRange)>),
+    /// In a partial shape-stub file, I am a name that the file exports only because the module
+    /// beneath it does. Reads of the name in the file don't see me.
+    UpstreamExport(Box<Name>),
     /// I am defined in this module at this location.
     Definition(ShortIdentifier),
     /// I am a mutable capture (`global` or `nonlocal`) declared at this location.
     MutableCapture(ShortIdentifier),
     /// I am a name with possible attribute/subscript narrowing coming from an assignment at this location.
     FacetAssign(ShortIdentifier),
-    /// I am a name after the `finally` body of the `try` statement at this location, which
-    /// assigned some of its attributes or items.
-    FinallyFacets(Box<(Name, TextRange)>),
+    /// I am a name on a path out of the `finally` body of the `try` statement at this location,
+    /// which assigned some of its attributes or items: the path that reached the end of the
+    /// statement, or the n-th that left it early.
+    FinallyFacets(Box<(Name, TextRange, u32)>),
+    /// I am the merge of a name at the first location without the phi at the head of the loop at
+    /// the second location, which is what the loop's back edge carries to the phi (see
+    /// `back_edge_without_head`).
+    LoopBackEdge(Box<(Name, TextRange, TextRange)>),
+    /// The value of the names that the path entering the loop at this range left unset, which
+    /// solves to `Never`.
+    LoopUnset(TextRange),
     /// The type at a specific return point.
     ReturnExplicit(TextRange),
     /// The implicit return type of a function, either Type::None or Type::Never.
@@ -952,6 +966,9 @@ pub(crate) enum Key {
     ContextExpr(TextRange),
     /// I am the context manager value for a `with` item without an assignment target.
     ContextValue(TextRange),
+    /// I am what the `__exit__` of the context manager at this range, a `with` item's context
+    /// expression, returns for an exception, which decides whether the manager may suppress it.
+    ContextExit(TextRange),
     /// I am the subject value of a `match` statement.
     MatchSubject(TextRange),
     /// I am the result of joining several branches.
@@ -975,12 +992,6 @@ pub(crate) enum Key {
     UsageLink(TextRange),
     /// A yield link - a placeholder used for first-usage type inference specifically for yield expressions.
     YieldLink(TextRange),
-    /// I am the type of a name that may involve a legacy type param (this may involve attribute narrows
-    /// of a module in the case of imported names like `foo.T`).
-    ///
-    /// The resulting type may not actually involve a legacy type param, since it may turn out I am
-    /// some other kind of type.
-    PossibleLegacyTParam(TextRange),
     /// A `del` statement.
     ///
     /// Deleting an attribute from a defined root uses this key to propagate the root's `TypeInfo`
@@ -990,13 +1001,21 @@ pub(crate) enum Key {
     Delete(TextRange),
     /// Match statement or if/elif chain that needs type-based exhaustiveness checking
     Exhaustive(ExhaustivenessKind, TextRange),
-    /// A `with` statement whose body terminated, which needs type-based reachability checking
+    /// Whether a context manager of the `with` statement at this range may suppress an
+    /// exception, which decides whether the code after it runs where its body raised.
     SuppressedException(TextRange),
     /// A suppression-only query for a narrow view, separate from normal with completion.
     SuppressionNarrow(TextRange),
+    /// The value, the second key, of a path that the join of the statement at this range takes
+    /// only where the path's key, the first, is not `Never` (see `Binding::Gated`).
+    Gated(Box<(Idx<Key>, Idx<Key>, TextRange)>),
     /// The termination of a merged flow whose live branches each ended in a statement that
     /// may have type `Never`. Solves to `Never` only if every branch does.
     FlowTermination(TextRange),
+    /// The termination of the paths through the body of the loop at this range that delete this
+    /// name and go on to the loop's next iteration. Solves to `Never` only if every such path
+    /// ends in a statement of type `Never`.
+    LoopDeletion(Box<(Name, TextRange)>),
     /// One syntactic exception-class expression from an `except` clause. A clause
     /// listing a tuple of classes has one of these per element.
     ExceptionClass(TextRange),
@@ -1014,16 +1033,19 @@ impl Ranged for Key {
         match self {
             Self::Import(x) => x.1,
             Self::ModuleAlias(x) => x.1,
-            // ImplicitGlobals (e.g. __file__, __name__) are synthesized and have no
-            // source text. TextRange::default() (0..0) points to the start of the
-            // file, which is a valid byte position and can be targeted by suppression
-            // comments. Do not copy this pattern for other keys — nearly all keys
-            // should carry a real source range.
-            Self::ImplicitGlobal(_) => TextRange::default(),
+            // ImplicitGlobals (e.g. __file__, __name__) and a partial shape-stub file's names
+            // from the module beneath it are synthesized and have no source text.
+            // TextRange::default() (0..0) points to the start of the file, which is a valid
+            // byte position and can be targeted by suppression comments. Do not copy this
+            // pattern for other keys — nearly all keys should carry a real source range.
+            Self::ImplicitGlobal(_) | Self::UpstreamExport(_) => TextRange::default(),
+            Self::OverlayImport(x) => x.1,
             Self::Definition(x) => x.range(),
             Self::MutableCapture(x) => x.range(),
             Self::FacetAssign(x) => x.range(),
             Self::FinallyFacets(x) => x.1,
+            Self::LoopBackEdge(x) => x.1,
+            Self::LoopUnset(x) => *x,
             Self::ReturnExplicit(r) => *r,
             Self::ReturnImplicit(x) => x.range(),
             Self::ReturnType(x) => x.range(),
@@ -1034,6 +1056,7 @@ impl Ranged for Key {
             Self::StmtExpr(r) => *r,
             Self::ContextExpr(r) => *r,
             Self::ContextValue(r) => *r,
+            Self::ContextExit(r) => *r,
             Self::MatchSubject(r) => *r,
             Self::Phi(x) => x.1,
             Self::Narrow(x) => x.1,
@@ -1043,11 +1066,12 @@ impl Ranged for Key {
             Self::UsageLink(r) => *r,
             Self::YieldLink(r) => *r,
             Self::Delete(r) => *r,
-            Self::PossibleLegacyTParam(r) => *r,
             Self::PatternNarrow(r) => *r,
             Self::Exhaustive(_, r) => *r,
             Self::SuppressedException(r) | Self::SuppressionNarrow(r) => *r,
+            Self::Gated(x) => x.2,
             Self::FlowTermination(r) => *r,
+            Self::LoopDeletion(x) => x.1,
             Self::ExceptionClass(r) => *r,
             Self::BranchTest(r) => *r,
             Self::BranchEnd(r) | Self::FunctoolsWrapperMutation(r) => *r,
@@ -1065,13 +1089,31 @@ impl DisplayWith<Module> for Key {
         match self {
             Self::Import(x) => write!(f, "Key::Import({} {})", x.0, ctx.display(&x.1)),
             Self::ModuleAlias(x) => write!(f, "Key::ModuleAlias({} {})", x.0, ctx.display(&x.1)),
+            Self::OverlayImport(x) => {
+                write!(f, "Key::OverlayImport({} {})", x.0, ctx.display(&x.1))
+            }
             Self::ImplicitGlobal(n) => write!(f, "Key::Global({n})"),
+            Self::UpstreamExport(n) => write!(f, "Key::UpstreamExport({n})"),
             Self::Definition(x) => write!(f, "Key::Definition({})", short(ctx, *x)),
             Self::MutableCapture(x) => write!(f, "Key::MutableCapture({})", short(ctx, *x)),
             Self::FacetAssign(x) => write!(f, "Key::FacetAssign({})", short(ctx, *x)),
+            Self::LoopUnset(x) => write!(f, "Key::LoopUnset({})", ctx.display(x)),
             Self::FinallyFacets(x) => {
-                write!(f, "Key::FinallyFacets({} {})", x.0, ctx.display(&x.1))
+                write!(
+                    f,
+                    "Key::FinallyFacets({} {} {})",
+                    x.0,
+                    ctx.display(&x.1),
+                    x.2
+                )
             }
+            Self::LoopBackEdge(x) => write!(
+                f,
+                "Key::LoopBackEdge({} {} {})",
+                x.0,
+                ctx.display(&x.1),
+                ctx.display(&x.2)
+            ),
             Self::ComputedRead(x) => write!(f, "Key::ComputedRead({})", short(ctx, *x)),
             Self::PromotedRead(x) => {
                 write!(f, "Key::PromotedRead({:?} {})", x.0, ctx.display(&x.1))
@@ -1081,6 +1123,7 @@ impl DisplayWith<Module> for Key {
             Self::StmtExpr(r) => write!(f, "Key::StmtExpr({})", ctx.display(r)),
             Self::ContextExpr(r) => write!(f, "Key::ContextExpr({})", ctx.display(r)),
             Self::ContextValue(r) => write!(f, "Key::ContextValue({})", ctx.display(r)),
+            Self::ContextExit(r) => write!(f, "Key::ContextExit({})", ctx.display(r)),
             Self::MatchSubject(r) => write!(f, "Key::MatchSubject({})", ctx.display(r)),
             Self::Phi(x) => write!(f, "Key::Phi({} {})", x.0, ctx.display(&x.1)),
             Self::Narrow(x) => {
@@ -1101,9 +1144,6 @@ impl DisplayWith<Module> for Key {
             Self::UsageLink(r) => write!(f, "Key::UsageLink({})", ctx.display(r)),
             Self::YieldLink(r) => write!(f, "Key::YieldLink({})", ctx.display(r)),
             Self::Delete(r) => write!(f, "Key::Delete({})", ctx.display(r)),
-            Self::PossibleLegacyTParam(r) => {
-                write!(f, "Key::PossibleLegacyTParam({})", ctx.display(r))
-            }
             Self::PatternNarrow(r) => write!(f, "Key::PatternNarrow({})", ctx.display(r)),
             Self::Exhaustive(kind, r) => {
                 write!(f, "Key::Exhaustive({:?}, {})", kind, ctx.display(r))
@@ -1112,7 +1152,11 @@ impl DisplayWith<Module> for Key {
                 write!(f, "Key::SuppressedException({})", ctx.display(r))
             }
             Self::SuppressionNarrow(r) => write!(f, "Key::SuppressionNarrow({})", ctx.display(r)),
+            Self::Gated(x) => write!(f, "Key::Gated({:?} {:?} {})", x.0, x.1, ctx.display(&x.2)),
             Self::FlowTermination(r) => write!(f, "Key::FlowTermination({})", ctx.display(r)),
+            Self::LoopDeletion(x) => {
+                write!(f, "Key::LoopDeletion({} {})", x.0, ctx.display(&x.1))
+            }
             Self::ExceptionClass(r) => write!(f, "Key::ExceptionClass({})", ctx.display(r)),
             Self::BranchTest(r) => write!(f, "Key::BranchTest({})", ctx.display(r)),
             Self::BranchEnd(r) => write!(f, "Key::BranchEnd({})", ctx.display(r)),
@@ -1523,7 +1567,15 @@ pub(crate) enum BindingExpect {
     /// Narrowing never makes a suite dead. `if x is None:` on a `str` narrows to `Never` too, but
     /// reporting that would condemn a defensive check that a wrong annotation makes real, and such
     /// checks are everywhere.
-    BranchSuiteReachability(Box<[BranchSuite]>),
+    ///
+    /// This binding also checks every test that control reaches, including those of the clauses
+    /// whose suites binding skips because the configuration decides their tests are false: such a
+    /// test still runs, though its suite does not.
+    BranchSuiteReachability {
+        suites: Box<[BranchSuite]>,
+        /// The tests of the clauses whose suites binding skips, which are not in `suites`.
+        skipped_tests: Box<[Expr]>,
+    },
     /// An `except` clause that earlier clauses in the same `try` statement may already
     /// catch everything for. Only emitted when there is at least one earlier clause.
     ExceptClauseReachability {
@@ -1701,8 +1753,16 @@ impl DisplayWith<Bindings> for BindingExpect {
                     ))
                 )
             }
-            Self::BranchSuiteReachability(branches) => {
-                write!(f, "BranchSuiteReachability({})", branches.len())
+            Self::BranchSuiteReachability {
+                suites,
+                skipped_tests,
+            } => {
+                write!(
+                    f,
+                    "BranchSuiteReachability({}, {})",
+                    suites.len(),
+                    skipped_tests.len()
+                )
             }
             Self::ExceptClauseReachability {
                 catches,
@@ -2061,6 +2121,9 @@ pub(crate) enum KeyAnnotation {
     ReturnAnnotation(ShortIdentifier),
     /// I am the annotation for the attribute at this range.
     AttrAnnotation(TextRange),
+    /// The type at this range in a class docstring, which every `__init__` of the class that
+    /// reads it shares.
+    ClassDocstringType(TextRange),
 }
 
 impl Ranged for KeyAnnotation {
@@ -2069,6 +2132,7 @@ impl Ranged for KeyAnnotation {
             Self::Annotation(x) => x.range(),
             Self::ReturnAnnotation(x) => x.range(),
             Self::AttrAnnotation(r) => *r,
+            Self::ClassDocstringType(r) => *r,
         }
     }
 }
@@ -2082,6 +2146,9 @@ impl DisplayWith<Module> for KeyAnnotation {
             }
             Self::AttrAnnotation(r) => {
                 write!(f, "KeyAnnotation::AttAnnotation({})", ctx.display(r))
+            }
+            Self::ClassDocstringType(r) => {
+                write!(f, "KeyAnnotation::ClassDocstringType({})", ctx.display(r))
             }
         }
     }
@@ -2157,20 +2224,22 @@ impl DisplayWith<Module> for KeyAbstractClassCheck {
     }
 }
 
+/// The legacy type parameters of a class, function or legacy type alias, keyed by the name of the
+/// definition.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct KeyLegacyTypeParam(pub(crate) ShortIdentifier);
+pub(crate) struct KeyLegacyTypeParams(pub(crate) ShortIdentifier);
 
-impl Ranged for KeyLegacyTypeParam {
+impl Ranged for KeyLegacyTypeParams {
     fn range(&self) -> TextRange {
         self.0.range()
     }
 }
 
-impl DisplayWith<Module> for KeyLegacyTypeParam {
+impl DisplayWith<Module> for KeyLegacyTypeParams {
     fn fmt(&self, f: &mut fmt::Formatter<'_>, ctx: &Module) -> fmt::Result {
         write!(
             f,
-            "KeyLegacyTypeParam({} {})",
+            "KeyLegacyTypeParams({} {})",
             ctx.display(&self.0),
             ctx.display(&self.0.range()),
         )
@@ -2426,7 +2495,8 @@ pub(crate) struct BindingUndecoratedFunction {
     /// `true` when the body directly calls `super(...).<this function>(...)`.
     pub(crate) calls_super_method: bool,
     pub(crate) class_key: Option<Idx<KeyClass>>,
-    pub(crate) legacy_tparams: Box<[Idx<KeyLegacyTypeParam>]>,
+    /// The legacy type parameters, if the function has annotations that could use any.
+    pub(crate) legacy_tparams: Option<Idx<KeyLegacyTypeParams>>,
     pub(crate) decorators: Box<[Idx<KeyDecorator>]>,
     pub(crate) parent: NestingContext,
     /// Parsed source for a user-defined type-level shape DSL function.
@@ -2477,11 +2547,12 @@ pub(crate) enum ReturnTypeKind {
         /// The returns from the function.
         returns: Box<[Idx<Key>]>,
         implicit_return: Idx<Key>,
-        /// The `yield`s and `yield from`s. If either of these are nonempty, this is a generator function.
-        /// We don't need to store `is_generator` flag in this case, as we can deduce that info by checking
-        /// whether these two fields are empty or not.
+        /// The `yield`s and `yield from`s that are bound.
         yields: Box<[Idx<KeyYield>]>,
         yield_froms: Box<[Idx<KeyYieldFrom>]>,
+        /// Whether the function is a generator. Python decides this from the syntax, so a
+        /// `yield` in a suite that the binder skips makes it one even with no `yields` bound.
+        is_generator: bool,
     },
 }
 
@@ -2607,6 +2678,11 @@ pub(crate) struct LoopPhi {
     /// The values that reach the loop's head: the one entering it and those its back edges
     /// carry.
     pub(crate) branches: SmallSet<Idx<Key>>,
+    /// The writes to the name's attributes and items that the back edges made, when every back
+    /// edge holds the value entering the loop and only its facets changed: the phi then joins as
+    /// a narrow of the entering value, with the facets the writes wrote as reassignments, the way
+    /// a `Phi` of narrows joins.
+    pub(crate) written_facets: Option<WrittenFacetsId>,
 }
 
 /// Information about a branch in a Phi node.
@@ -2622,14 +2698,16 @@ pub(crate) struct BranchInfo {
 
 #[derive(Clone, Debug)]
 pub(crate) enum TypeAliasParams {
-    Legacy(Option<Box<[Idx<KeyLegacyTypeParam>]>>),
+    /// The legacy type parameters of an alias that binding knows to be one. An assignment that
+    /// solving recognizes as an implicit alias has none, and collects them from its value.
+    Legacy(Option<Idx<KeyLegacyTypeParams>>),
     Scoped(Option<TypeParams>),
     /// Type parameters for a type alias created via a `TypeAliasType` call
     /// `declared_params` are the params declared via the `type_params` keyword.
-    /// `legacy_params` are all of the legacy type param usages in the alias.
+    /// `legacy_params` are the legacy type variables that the alias's value uses.
     TypeAliasType {
         declared_params: Vec<Expr>,
-        legacy_params: Box<[Idx<KeyLegacyTypeParam>]>,
+        legacy_params: Idx<KeyLegacyTypeParams>,
     },
 }
 
@@ -2652,7 +2730,6 @@ pub(crate) struct NameAssign {
     pub(crate) name_range: TextRange,
     pub(crate) annotation: Option<(AnnotationStyle, Idx<KeyAnnotation>)>,
     pub(crate) expr: Box<Expr>,
-    pub(crate) legacy_tparams: Option<Box<[Idx<KeyLegacyTypeParam>]>>,
     pub(crate) is_in_function_scope: bool,
     /// Known global/nonlocal writes outside module scope cannot take inline annotations.
     pub(crate) is_mutable_capture: bool,
@@ -2777,10 +2854,7 @@ pub(crate) enum GateCondition {
     /// A `with` whose body ended in a jump. Control continues past it only if one of these
     /// managers suppresses the exception that reached it, so the code after is dead when every
     /// one of them is known not to.
-    ManagerSuppresses {
-        contexts: Box<[Idx<Key>]>,
-        kind: IsAsync,
-    },
+    ManagerSuppresses { exits: Box<[Idx<Key>]> },
     /// An expression statement. Control continues past it only if evaluating it returned, so
     /// the code after is dead when its type is `Never`.
     ExpressionReturns { result: Idx<Key> },
@@ -2794,10 +2868,9 @@ pub(crate) enum GateCondition {
 /// raised, or may have raised before executing a terminating jump.
 #[derive(Clone, Debug)]
 pub(crate) struct SuppressedException {
-    /// The context expressions of the `with` items, outermost first. Any one of them
-    /// suppressing the exception is enough for control flow to resume.
-    pub(crate) contexts: Box<[Idx<Key>]>,
-    pub(crate) kind: IsAsync,
+    /// The `Key::ContextExit` of each `with` item, outermost first. Any one of them suppressing
+    /// the exception is enough for control flow to resume.
+    pub(crate) exits: Box<[Idx<Key>]>,
     /// Set when the body did not syntactically terminate but ended in an expression
     /// that may have type `Never` (e.g. a `NoReturn` call or a nested `with`). The body
     /// only terminates if this solves to `Never`.
@@ -2884,10 +2957,6 @@ pub(crate) struct ImportFallback {
     /// The missing-module error for the module itself is handled by a separate
     /// per-statement `Binding::Module`.
     pub(crate) diagnostic: ModuleDiagnostic,
-    /// If true, the import site is dead code (statically unreachable).
-    /// Suppress the missing-attribute error in that case — the bind-time
-    /// logic did the same via `is_unreachable_from_static_test`.
-    pub(crate) is_unreachable: bool,
 }
 
 /// Data for a name in a class body that wasn't found in the static scope.
@@ -2989,6 +3058,10 @@ pub(crate) enum Binding {
         IsAsync,
         bool,
     ),
+    /// What the `__exit__` (`__aexit__` if async) of a `with` item's context manager, the
+    /// expression's key, returns when called with an exception. Every check of whether the item
+    /// may suppress an exception reads it, so the call is solved once per item.
+    ContextExit(Idx<Key>, IsAsync),
     /// A value at a specific position in an unpacked iterable expression.
     /// Example: UnpackedValue(('a', 'b')), 1) represents 'b'.
     /// The optional `MultiTargetReceiver` carries the canonical class identity
@@ -3013,13 +3086,6 @@ pub(crate) enum Binding {
     /// A type variable whose identity is fixed while binding, such as a name
     /// declared by `@shape_vars` and referenced inside a `Shaped` shape string.
     Quantified(Box<Quantified>),
-    /// A reference in an inner scope to a type parameter from an outer class scope. A class
-    /// scope is "outer" if there is another intervening class scope in between. Example:
-    ///   class A[T]:
-    ///     class B[U]:
-    ///       x: T  # <- this is an OuterClassTypeParameter
-    ///       y: U  # <- this is not
-    OuterClassTypeParameter(Idx<Key>, TextRange),
     /// The type of a function.
     Function {
         /// A reference to the KeyDecoratedFunction that points to the def.
@@ -3078,13 +3144,6 @@ pub(crate) enum Binding {
             Option<ModuleDiagnostic>,
         )>,
     ),
-    /// A name that might be a legacy type parameter. Solving this gives the Quantified type if so.
-    /// - The first `bool` flag records that this function / class has scoped type parameters, in
-    ///   which case the use of legacy type parameters is invalid; the error is reported at the
-    ///   range of whichever key it applies to.
-    /// - The second `bool` flag records whether the type parameter shadows a same-named type
-    ///   parameter from an enclosing scope, which is an error.
-    PossibleLegacyTParam(Idx<KeyLegacyTypeParam>, bool, bool),
     /// An assignment to a name.
     NameAssign(Box<NameAssign>),
     /// A type alias (legacy, scoped, or `TypeAliasType` call).
@@ -3098,6 +3157,9 @@ pub(crate) enum Binding {
     TypeAliasRef(Box<TypeAliasRefBinding>),
     /// An entry in a MatchMapping. The Key looks up the value being matched, the Expr is the key we're extracting.
     PatternMatchMapping(Box<Expr>, Idx<Key>),
+    /// The `**rest` capture of a MatchMapping, a new `dict` of the entries that the pattern does
+    /// not extract. The Key looks up the value being matched.
+    PatternMatchMappingRest(Idx<Key>),
     /// An entry in a MatchClass. The Key looks up the value being matched, the Expr is the class name.
     /// Positional patterns index into __match_args__, and keyword patterns match an attribute name.
     PatternMatchClassPositional(Box<(Box<Expr>, usize, Idx<Key>, TextRange)>),
@@ -3158,6 +3220,10 @@ pub(crate) enum Binding {
     /// control flow resumes after the `with`.
     /// Resolves to `Never` if the body terminates and no context manager suppresses.
     SuppressedException(Box<SuppressedException>),
+    /// The answer of the second key where the first, a gate, is not `Never`, and `Never` where it
+    /// is, without solving the second key, so that a join that takes the second key only where the
+    /// gate is live does not depend on it where the gate is dead.
+    Gated(Box<(Idx<Key>, Idx<Key>)>),
     /// Resolves to `Never` when control never evaluates the test, because an earlier test in
     /// the chain is always true. Otherwise resolves to `Literal[True]` or `Literal[False]` when
     /// declarations settle the test's value in every environment, and to `bool` when they don't.
@@ -3264,6 +3330,7 @@ impl DisplayWith<Bindings> for Binding {
             Self::ContextValue(a, x, _, kind, _) => {
                 write!(f, "ContextValue({}, {}, {kind:?})", ann(a), ctx.display(*x))
             }
+            Self::ContextExit(x, kind) => write!(f, "ContextExit({}, {kind:?})", ctx.display(*x)),
             Self::UnpackedValue(value) => {
                 let pos = match &value.position {
                     UnpackedPosition::ExactIndex(i, _) | UnpackedPosition::Index(i, _) => {
@@ -3323,12 +3390,6 @@ impl DisplayWith<Bindings> for Binding {
             Self::Global(g) => write!(f, "Global({})", g.name()),
             Self::TypeParameter(tp) => {
                 write!(f, "TypeParameter({}, {}, ..)", tp.identity, tp.kind)
-            }
-            Self::OuterClassTypeParameter(k, _) => {
-                write!(f, "OuterClassTypeParameter({})", ctx.display(*k))
-            }
-            Self::PossibleLegacyTParam(legacy_tparam, ..) => {
-                write!(f, "PossibleLegacyTParam({})", ctx.display(*legacy_tparam))
             }
             Self::AnnotatedType(k1, k2) => {
                 write!(
@@ -3397,6 +3458,9 @@ impl DisplayWith<Bindings> for Binding {
                     m.display(mapping_key),
                     ctx.display(*binding_key),
                 )
+            }
+            Self::PatternMatchMappingRest(k) => {
+                write!(f, "PatternMatchMappingRest({})", ctx.display(*k))
             }
             Self::PatternMatchClassPositional(pattern) => {
                 let (class, idx, key, range) = pattern.as_ref();
@@ -3510,15 +3574,16 @@ impl DisplayWith<Bindings> for Binding {
                 }
                 write!(f, "])")
             }
+            Self::Gated(x) => write!(f, "Gated({}, {})", ctx.display(x.0), ctx.display(x.1)),
             Self::SuppressedException(x) => {
                 write!(f, "SuppressedException([")?;
-                for (i, idx) in x.contexts.iter().enumerate() {
+                for (i, idx) in x.exits.iter().enumerate() {
                     if i > 0 {
                         write!(f, ", ")?;
                     }
                     write!(f, "{}", ctx.display(*idx))?;
                 }
-                write!(f, "], {:?}, ", x.kind)?;
+                write!(f, "], ")?;
                 match x.body {
                     Some(body) => write!(f, "{})", ctx.display(body)),
                     None => write!(f, "terminated)"),
@@ -3543,6 +3608,17 @@ impl DisplayWith<Bindings> for Binding {
 }
 
 impl Binding {
+    /// An implicit synthetic import of `name` from `module`, which exists there.
+    pub(crate) fn synthetic_import(module: ModuleName, name: Name) -> Self {
+        Self::Import(Box::new(ImportBinding {
+            module,
+            name,
+            alias: ImportAlias::NoAlias,
+            check_deprecated: None,
+            fallback: None,
+        }))
+    }
+
     /// Return the best guess for the kind of a symbol X, if this binding is pointed to by
     /// a definition key of X.
     pub(crate) fn symbol_kind(&self) -> Option<SymbolKind> {
@@ -3551,9 +3627,7 @@ impl Binding {
             | Binding::ParamSpec(_)
             | Binding::TypeVarTuple(_)
             | Binding::TypeParameter(_)
-            | Binding::Quantified(_)
-            | Binding::OuterClassTypeParameter(..)
-            | Binding::PossibleLegacyTParam(..) => Some(SymbolKind::TypeParameter),
+            | Binding::Quantified(_) => Some(SymbolKind::TypeParameter),
             Binding::Global(_) => Some(SymbolKind::Variable),
             Binding::Function { in_class, .. } => {
                 if *in_class {
@@ -3582,7 +3656,9 @@ impl Binding {
             | Binding::StaticLambdaParameter(_)
             | Binding::TypeLevelLambdaParameter(_)
             | Binding::FunctionParameter(_) => Some(SymbolKind::Parameter),
-            Binding::PatternCapture(_) => Some(SymbolKind::Variable),
+            Binding::PatternCapture(_) | Binding::PatternMatchMappingRest(_) => {
+                Some(SymbolKind::Variable)
+            }
             Binding::IterableValueComprehension(..) | Binding::IterableValueLoop(..) => {
                 Some(SymbolKind::Variable)
             }
@@ -3623,6 +3699,8 @@ impl Binding {
             | Binding::Exhaustive(_)
             | Binding::ExceptionClass(_, _)
             | Binding::SuppressedException(_)
+            | Binding::Gated(_)
+            | Binding::ContextExit(..)
             | Binding::BranchTest(_)
             | Binding::BranchEnd(_)
             | Binding::FunctoolsWrapperMutation(_) => None,
@@ -3806,6 +3884,10 @@ pub(crate) enum BindingAnnotation {
     /// The type that a docstring declares for the unannotated parameter with this name.
     /// Docstrings are informal, so a type that does not check is dropped without an error.
     DocstringParam(Name, Expr),
+    /// The type that the class docstring declares for the unannotated parameter with this name of
+    /// an `__init__`: the shared type of the class docstring, whose type variables that are not
+    /// in scope there become the type parameters of this `__init__`.
+    ClassDocstringParam(Name, Idx<KeyAnnotation>, Idx<KeyLegacyTypeParams>),
     /// A special form declaration like `Literal: _SpecialForm`.
     SpecialForm(AnnotationTarget, SpecialForm),
 }
@@ -3828,6 +3910,9 @@ impl DisplayWith<Bindings> for BindingAnnotation {
             ),
             Self::DocstringParam(name, x) => {
                 write!(f, "DocstringParam({name}, {})", ctx.module().display(x))
+            }
+            Self::ClassDocstringParam(name, shared, _) => {
+                write!(f, "ClassDocstringParam({name}, {})", ctx.display(*shared))
             }
             Self::SpecialForm(target, sf) => write!(f, "SpecialForm({target}, {sf})"),
         }
@@ -3855,8 +3940,9 @@ impl DisplayWith<Bindings> for BindingClass {
 pub(crate) struct BindingTParams {
     pub(crate) name: Identifier,
     pub(crate) scoped_type_params: Option<Box<TypeParams>>,
-    pub(crate) generic_bases: Box<[BaseClassGeneric]>,
-    pub(crate) legacy_tparams: Box<[Idx<KeyLegacyTypeParam>]>,
+    /// The bases, whose `Generic` and `Protocol` bases list type parameters.
+    pub(crate) bases: Idx<KeyClassBaseType>,
+    pub(crate) legacy_tparams: Option<Idx<KeyLegacyTypeParams>>,
 }
 
 impl DisplayWith<Bindings> for BindingTParams {
@@ -4295,59 +4381,42 @@ impl DisplayWith<Bindings> for BindingAbstractClassCheck {
     }
 }
 
+/// The type expressions of a definition whose type variables may be legacy type parameters of
+/// it: the parameter and return annotations of a function, the bases of a class, or the value of
+/// a legacy type alias. Solving resolves the names in them, without interpreting them as types,
+/// to find the type variables (see `AnswersSolver::solve_legacy_type_params`). The expressions
+/// belong to the bindings that interpret them, which this binding refers to.
 #[derive(Clone, Debug)]
-/// A name in the signature or bases of a definition that may be a legacy type parameter
-/// (`T = typing.TypeVar("T")`) of that definition.
-pub(crate) struct BindingLegacyTypeParam {
-    /// The definition and the position of the name among the names that the definition's
-    /// collector met, which identify the `Quantified` if the name is a type variable.
-    pub(crate) anchor: AnchorIndex,
-    pub(crate) source: LegacyTypeParamSource,
+pub(crate) struct BindingLegacyTypeParams {
+    /// The definition, which identifies its type parameters with their positions.
+    pub(crate) anchor: QuantifiedAnchor,
+    /// Whether the definition also has scoped type parameters, which legacy ones must not be
+    /// mixed with.
+    pub(crate) has_scoped_tparams: bool,
+    pub(crate) signature: LegacyTypeParamsSignature,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum LegacyTypeParamSource {
-    /// The key points directly to an expression that may be a legacy type parameter.
-    ParamKeyed(Idx<Key>),
-    ModuleKeyed(Box<LegacyTypeParamModule>),
+pub(crate) enum LegacyTypeParamsSignature {
+    /// The annotations of the parameters, including types read from docstrings, and the return
+    /// annotation. Only the parameters bind a `ParamSpec` that `P.args` and `P.kwargs` refer to
+    /// (PEP 612).
+    Function {
+        parameters: Box<[Idx<KeyAnnotation>]>,
+        returns: Option<Idx<KeyAnnotation>>,
+    },
+    /// The bases of a class, and its `extra_items` keyword.
+    Class {
+        bases: Idx<KeyClassBaseType>,
+        metadata: Idx<KeyClassMetadata>,
+    },
+    /// The value of a legacy type alias.
+    TypeAlias(Idx<KeyTypeAlias>),
 }
 
-/// A module attribute that may be a legacy type parameter. For `pkg.mod.T`, `base` is
-/// the binding for the local name `pkg`, and `attrs` contains `mod` and `T`.
-#[derive(Clone, Debug)]
-pub(crate) struct LegacyTypeParamModule {
-    /// The binding for the dotted reference's base name.
-    /// Every possible legacy type param from the same module rebinds this name, so `base` points
-    /// to the preceding binding for the base name, with the first legacy type param binding
-    /// pointing to the original binding for the base name.
-    pub(crate) base: Idx<Key>,
-    /// The attribute path from the base name to the possible type parameter.
-    pub(crate) attrs: Vec1<Name>,
-}
-
-impl DisplayWith<Bindings> for BindingLegacyTypeParam {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>, ctx: &Bindings) -> fmt::Result {
-        write!(f, "BindingLegacyTypeParam(")?;
-        match &self.source {
-            LegacyTypeParamSource::ParamKeyed(k) => write!(f, "{}", ctx.display(*k)),
-            LegacyTypeParamSource::ModuleKeyed(module) => {
-                write!(f, "{}", ctx.display(module.base))?;
-                for attr in module.attrs.iter() {
-                    write!(f, ".{}", attr)?;
-                }
-                Ok(())
-            }
-        }?;
-        write!(f, ")")
-    }
-}
-
-impl BindingLegacyTypeParam {
-    pub(crate) fn idx(&self) -> Idx<Key> {
-        match &self.source {
-            LegacyTypeParamSource::ParamKeyed(idx) => *idx,
-            LegacyTypeParamSource::ModuleKeyed(module) => module.base,
-        }
+impl DisplayWith<Bindings> for BindingLegacyTypeParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>, _ctx: &Bindings) -> fmt::Result {
+        write!(f, "BindingLegacyTypeParams({:?})", self.anchor)
     }
 }
 

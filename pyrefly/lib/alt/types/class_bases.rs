@@ -31,7 +31,6 @@ use ruff_python_ast::Expr;
 use ruff_text_size::Ranged;
 use ruff_text_size::TextRange;
 use starlark_map::Hashed;
-use starlark_map::small_map::SmallMap;
 
 use crate::alt::answers::LookupAnswer;
 use crate::alt::answers_solver::AnswersSolver;
@@ -430,24 +429,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         else {
             return;
         };
-        let quantified = self
-            .bindings()
-            .get(idx)
-            .legacy_tparams
-            .iter()
-            .filter_map(|key| {
-                let parameter = self.get_idx(*key).parameter()?;
-                let value = self.legacy_tparam_value(self.bindings().get(*key));
-                Some((value.into_ty(), parameter))
-            })
-            .collect::<SmallMap<_, _>>();
-        ty.transform_types_in_type_variable_positions(&mut |t| {
-            if t.is_raw_legacy_type_variable()
-                && let Some(parameter) = quantified.get(t)
-            {
-                *t = (*parameter).clone().to_type(self.heap);
-            }
-        });
+        if let Some(legacy_tparams) = self.bindings().get(idx).legacy_tparams {
+            self.quantify_raw_legacy_type_variables(ty, legacy_tparams);
+        }
     }
 
     pub(crate) fn class_bases_of(

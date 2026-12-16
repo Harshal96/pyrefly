@@ -36,7 +36,7 @@ use crate::alt::types::class_metadata::ClassSynthesizedFields;
 use crate::alt::types::class_metadata::DjangoReverseRelationIndex;
 use crate::alt::types::decorated_function::Decorator;
 use crate::alt::types::decorated_function::UndecoratedFunction;
-use crate::alt::types::legacy_lookup::LegacyTypeParameterLookup;
+use crate::alt::types::legacy_lookup::LegacyTypeParams;
 use crate::alt::types::yields::YieldFromResult;
 use crate::alt::types::yields::YieldResult;
 use crate::binding::binding::AnnAssignHasValue;
@@ -59,7 +59,7 @@ use crate::binding::binding::BindingDecorator;
 use crate::binding::binding::BindingDjangoRelations;
 use crate::binding::binding::BindingExpect;
 use crate::binding::binding::BindingExport;
-use crate::binding::binding::BindingLegacyTypeParam;
+use crate::binding::binding::BindingLegacyTypeParams;
 use crate::binding::binding::BindingSentinelName;
 use crate::binding::binding::BindingTParamDefault;
 use crate::binding::binding::BindingTParamRestriction;
@@ -88,7 +88,7 @@ use crate::binding::binding::KeyDecorator;
 use crate::binding::binding::KeyDjangoRelations;
 use crate::binding::binding::KeyExpect;
 use crate::binding::binding::KeyExport;
-use crate::binding::binding::KeyLegacyTypeParam;
+use crate::binding::binding::KeyLegacyTypeParams;
 use crate::binding::binding::KeySentinelName;
 use crate::binding::binding::KeyTParamDefault;
 use crate::binding::binding::KeyTParamRestriction;
@@ -141,6 +141,16 @@ pub(crate) trait Solve<Ans: LookupAnswer>: Keyed {
     /// sufficient for now.
     fn promote_recursive(heap: &TypeHeap, x: Var) -> Self::Answer;
 
+    /// The answer that a cold iteration of a cycle gives back for this binding while it is being
+    /// solved, when part of its answer is known without the cycle; otherwise the cycle gives back
+    /// a recursive placeholder.
+    fn cold_placeholder(
+        _answers: &AnswersSolver<Ans>,
+        _binding: &Self::Value,
+    ) -> Option<Self::Answer> {
+        None
+    }
+
     /// We solved a binding, but during its execution we gave some people back a recursive value.
     /// Record that recursive value along with the answer.
     fn record_recursive(
@@ -190,6 +200,10 @@ impl<Ans: LookupAnswer> Solve<Ans> for Key {
         } else {
             answers.create_recursive(binding)
         }
+    }
+
+    fn cold_placeholder(answers: &AnswersSolver<Ans>, binding: &Binding) -> Option<TypeInfo> {
+        answers.cold_placeholder_of_store(binding)
     }
 
     fn promote_recursive(heap: &TypeHeap, x: Var) -> Self::Answer {
@@ -651,18 +665,18 @@ impl<Ans: LookupAnswer> Solve<Ans> for KeySentinelName {
     }
 }
 
-impl<Ans: LookupAnswer> Solve<Ans> for KeyLegacyTypeParam {
+impl<Ans: LookupAnswer> Solve<Ans> for KeyLegacyTypeParams {
     fn solve(
         answers: &AnswersSolver<Ans>,
-        binding: &BindingLegacyTypeParam,
+        binding: &BindingLegacyTypeParams,
         _range: TextRange,
-        _errors: &ErrorCollector,
+        errors: &ErrorCollector,
     ) -> SolveResult<Self> {
-        SolveResult::Answer(answers.solve_legacy_tparam(binding))
+        SolveResult::Answer(answers.solve_legacy_type_params(binding, errors))
     }
 
-    fn promote_recursive(heap: &TypeHeap, _: Var) -> Self::Answer {
-        LegacyTypeParameterLookup::NotParameter(heap.mk_any_implicit())
+    fn promote_recursive(_heap: &TypeHeap, _: Var) -> Self::Answer {
+        LegacyTypeParams::default()
     }
 }
 

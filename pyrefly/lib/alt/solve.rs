@@ -31,6 +31,7 @@ use pyrefly_types::dimension::Int;
 use pyrefly_types::dimension::gradual_size;
 use pyrefly_types::display::TypeDisplayContext;
 use pyrefly_types::env::TypeEnv;
+use pyrefly_types::facet::FacetChain;
 use pyrefly_types::facet::FacetKind;
 use pyrefly_types::function::BodyKind;
 use pyrefly_types::identity::IdentityIgnored;
@@ -57,6 +58,7 @@ use pyrefly_types::type_alias::TypeAliasData;
 use pyrefly_types::type_alias::TypeAliasIndex;
 use pyrefly_types::type_alias::TypeAliasRef;
 use pyrefly_types::type_alias::TypeAliasStyle;
+use pyrefly_types::type_info::JoinBase;
 use pyrefly_types::type_info::JoinStyle;
 use pyrefly_types::type_info::TypeInfo;
 use pyrefly_types::type_info::WrittenFacets;
@@ -128,10 +130,12 @@ use crate::alt::types::class_metadata::ClassSynthesizedFields;
 use crate::alt::types::class_metadata::DataclassKind;
 use crate::alt::types::decorated_function::Decorator;
 use crate::alt::types::decorated_function::UndecoratedFunction;
-use crate::alt::types::legacy_lookup::LegacyTypeParameterLookup;
+use crate::alt::types::legacy_lookup::LegacyTypeParam;
+use crate::alt::types::legacy_lookup::LegacyTypeParams;
 use crate::alt::types::yields::YieldFromResult;
 use crate::alt::types::yields::YieldResult;
 use crate::alt::unwrap::HintRef;
+use crate::binding::base_class::BaseClass;
 use crate::binding::base_class::BaseClassExpr;
 use crate::binding::binding::AnnAssignHasValue;
 use crate::binding::binding::AnnotationStyle;
@@ -151,7 +155,7 @@ use crate::binding::binding::BindingClassSynthesizedFields;
 use crate::binding::binding::BindingDecoratedFunction;
 use crate::binding::binding::BindingDecorator;
 use crate::binding::binding::BindingExpect;
-use crate::binding::binding::BindingLegacyTypeParam;
+use crate::binding::binding::BindingLegacyTypeParams;
 use crate::binding::binding::BindingTParamDefault;
 use crate::binding::binding::BindingTParamRestriction;
 use crate::binding::binding::BindingTParams;
@@ -175,7 +179,7 @@ use crate::binding::binding::Key;
 use crate::binding::binding::KeyAnnotation;
 use crate::binding::binding::KeyClass;
 use crate::binding::binding::KeyExport;
-use crate::binding::binding::KeyLegacyTypeParam;
+use crate::binding::binding::KeyLegacyTypeParams;
 use crate::binding::binding::KeyTParams;
 use crate::binding::binding::KeyTypeAlias;
 use crate::binding::binding::KeyUndecoratedFunction;
@@ -183,8 +187,9 @@ use crate::binding::binding::Keyed;
 use crate::binding::binding::LabelPath;
 use crate::binding::binding::LastPath;
 use crate::binding::binding::LastStmt;
-use crate::binding::binding::LegacyTypeParamSource;
+use crate::binding::binding::LegacyTypeParamsSignature;
 use crate::binding::binding::LinkedKey;
+use crate::binding::binding::LoopPhi;
 use crate::binding::binding::ModuleDiagnostic;
 use crate::binding::binding::MultiTargetReceiver;
 use crate::binding::binding::NoneIfRecursive;
@@ -401,6 +406,24 @@ impl LegacyTypeParamCollector {
     }
 }
 
+/// A type parameter of a definition whose body contains a reference to its type variable.
+struct EnclosingLegacyTParam {
+    quantified: Quantified,
+    /// Whether the definition is a class.
+    of_class: bool,
+    /// Whether the body of a class nested in the definition also contains the reference.
+    behind_class: bool,
+}
+
+impl EnclosingLegacyTParam {
+    /// Whether a reference in a body sees the type parameter. A class body hides the type
+    /// parameters of enclosing classes, but not those of enclosing functions. A function
+    /// signature behind a class body is stricter (see `solve_legacy_tparam`).
+    fn visible_in_body(&self) -> bool {
+        !(self.of_class && self.behind_class)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum TypeFormContext<'a> {
     /// A type expression parsed without an enclosing annotation context.
@@ -603,53 +626,474 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    /// Resolve the original value before a possible legacy type parameter is quantified.
-    pub(crate) fn legacy_tparam_value(&self, binding: &BindingLegacyTypeParam) -> TypeInfo {
-        match &binding.source {
-            LegacyTypeParamSource::ParamKeyed(k) => self.get_idx(*k).clone(),
-            LegacyTypeParamSource::ModuleKeyed(module) => {
-                // Errors in attribute lookup are reported elsewhere.
-                module
-                    .attrs
-                    .iter()
-                    .fold(self.get_idx(module.base).clone(), |acc, attr| {
-                        self.attr_infer(
-                            &acc,
-                            attr,
-                            TextRange::default(),
-                            &self.error_swallower(),
-                            None,
-                        )
-                    })
+    /// Decide the legacy type parameters of a definition: the type variables that its signature,
+    /// bases or alias value reads, in the order they first appear, without the ones that refer to
+    /// a type parameter of an enclosing definition.
+    ///
+    /// Only the names in the type expressions are resolved, and only those that could be a type
+    /// variable, so this never interprets the expressions as types. Interpreting them needs the
+    /// type parameters, as in a class whose bases name the class itself
+    /// (`class Node(Generic[T], Iterable["Node[T]"])`) or a recursive alias.
+    ///
+    /// The definition and a type variable's position among the names it reads identify the
+    /// type parameter's `Quantified`, so two functions that both use an imported `T` get
+    /// `Quantified`s with different identities even though they share the same module-level
+    /// `TypeVar` declaration.
+    ///
+    /// A type variable that is a type parameter of an enclosing definition refers to it from a
+    /// function signature, unless a class body lies between them, and from a type alias, if a
+    /// reference in the body could see it. Otherwise it declares a new type parameter, which is
+    /// an error in class bases and function signatures.
+    pub(crate) fn solve_legacy_type_params(
+        &self,
+        binding: &BindingLegacyTypeParams,
+        errors: &ErrorCollector,
+    ) -> LegacyTypeParams {
+        let bindings = self.bindings();
+        let mut names = Vec::new();
+        let mut in_parameters = None;
+        match &binding.signature {
+            LegacyTypeParamsSignature::Function {
+                parameters,
+                returns,
+            } => {
+                for annotation in parameters.iter() {
+                    self.collect_annotation_names(*annotation, &mut names);
+                }
+                in_parameters = Some(names.len());
+                if let Some(returns) = returns {
+                    self.collect_annotation_names(*returns, &mut names);
+                }
+            }
+            LegacyTypeParamsSignature::Class { bases, metadata } => {
+                for base in bindings.get(*bases).bases.iter() {
+                    match base {
+                        BaseClass::Generic(generic) => {
+                            for arg in generic.args.iter() {
+                                self.collect_type_expr_names(arg, &mut names);
+                            }
+                        }
+                        BaseClass::BaseClassExpr(base @ BaseClassExpr::Subscript { .. }) => {
+                            self.collect_base_class_names(base, &mut names);
+                        }
+                        _ => {}
+                    }
+                    self.collect_shape_comment_names(base.range(), &mut names);
+                }
+                for keyword in bindings.get(*metadata).keywords.iter() {
+                    if keyword
+                        .arg
+                        .as_ref()
+                        .is_some_and(|name| name.id == "extra_items")
+                    {
+                        self.collect_type_expr_names(&keyword.value, &mut names);
+                    }
+                }
+            }
+            LegacyTypeParamsSignature::TypeAlias(alias) => {
+                let value = match bindings.get(*alias) {
+                    BindingTypeAlias::Legacy { expr, .. } => Some(&**expr),
+                    BindingTypeAlias::TypeAliasType { expr, .. } => expr.as_deref(),
+                    BindingTypeAlias::Scoped { .. } => {
+                        unreachable!("a scoped type alias has no legacy type parameters")
+                    }
+                };
+                if let Some(value) = value {
+                    self.collect_type_expr_names(value, &mut names);
+                }
+            }
+        }
+
+        // Only a function's parameter list sees a subset of the type parameters (PEP 612); for a
+        // class or alias, all of them count.
+        let in_parameters = in_parameters.unwrap_or(names.len());
+
+        // A name read twice is one possible type parameter, at its first position.
+        let mut seen = SmallSet::new();
+        let mut tparams: Vec<LegacyTypeParam> = Vec::new();
+        let mut parameters_end = 0;
+        for (index, name) in names.iter().enumerate() {
+            if in_parameters == index {
+                parameters_end = tparams.len();
+            }
+            if !seen.insert(self.module().code_at(name.range())) {
+                continue;
+            }
+            // `foo.T` is reported at `T`.
+            let range = match name {
+                Expr::Attribute(attribute) => attribute.attr.range,
+                _ => name.range(),
+            };
+            let Some(ty) = self.possible_legacy_type_var(name) else {
+                continue;
+            };
+            if let Some(decl) = self.legacy_type_var_decl(&ty)
+                && let Some(enclosing) = self.enclosing_legacy_tparam(range, decl)
+            {
+                match binding.anchor {
+                    // Behind any class body, even one that sees the type parameter of an
+                    // enclosing function, a function signature declares a new type parameter.
+                    // This differs from `visible_in_body`.
+                    QuantifiedAnchor::Function(_) if !enclosing.behind_class => continue,
+                    QuantifiedAnchor::TypeAlias(_) if enclosing.visible_in_body() => continue,
+                    QuantifiedAnchor::TypeAlias(_) => {}
+                    QuantifiedAnchor::Class(_) | QuantifiedAnchor::Function(_) => {
+                        self.error(
+                            errors,
+                            range,
+                            ErrorKind::InvalidTypeVar,
+                            format!(
+                                "Type parameter `{}` shadows a type parameter of the same name from an enclosing scope",
+                                self.module().code_at(range)
+                            ),
+                        );
+                    }
+                    QuantifiedAnchor::None | QuantifiedAnchor::LambdaParameter(_) => {
+                        unreachable!("legacy type parameters belong to a definition")
+                    }
+                }
+            }
+            let Some(x) = ty.as_type_var_like() else {
+                continue;
+            };
+            let bare_name = match name {
+                Expr::Name(name) => Some(name.id.clone()),
+                _ => None,
+            };
+            // A type variable that the signature spells two ways (`T` and `foo.T`) is one type
+            // parameter, the first one, which every name for it binds.
+            if let Some(p) = tparams
+                .iter_mut()
+                .find(|p| self.is_legacy_tparam_of(&p.quantified, x.decl()))
+            {
+                p.names.extend(bare_name);
+                continue;
+            }
+            if binding.has_scoped_tparams {
+                self.error(
+                    errors,
+                    range,
+                    ErrorKind::InvalidTypeVar,
+                    format!(
+                        "Type parameter `{}` is not included in the type parameter list",
+                        self.module().code_at(range)
+                    ),
+                );
+            }
+            let identity = QuantifiedIdentity::new(
+                self.module().key(),
+                AnchorIndex::new(binding.anchor, index as u32),
+                QuantifiedOrigin::ScopedLegacy(*x.decl()),
+            );
+            tparams.push(LegacyTypeParam {
+                quantified: Quantified::from_type_var_like(x, identity, self),
+                names: bare_name.into_iter().collect(),
+            });
+        }
+        if in_parameters == names.len() {
+            parameters_end = tparams.len();
+        }
+        LegacyTypeParams::new(tparams, parameters_end)
+    }
+
+    /// Collect the names in an annotation, and in the shape comments on it, that could be legacy
+    /// type variables.
+    fn collect_annotation_names<'b>(
+        &'b self,
+        annotation: Idx<KeyAnnotation>,
+        names: &mut Vec<&'b Expr>,
+    ) {
+        let expr = match self.bindings().get(annotation) {
+            BindingAnnotation::AnnotateExpr(_, expr, ..)
+            | BindingAnnotation::DocstringParam(_, expr) => expr,
+            BindingAnnotation::ClassDocstringParam(..) | BindingAnnotation::SpecialForm(..) => {
+                unreachable!("a signature lists the annotations that hold its type expressions")
+            }
+        };
+        self.collect_type_expr_names(expr, names);
+        self.collect_shape_comment_names(expr.range(), names);
+    }
+
+    /// Collect the names in the subscripts of a base class expression that could be legacy type
+    /// variables. The class it names is not one.
+    fn collect_base_class_names<'b>(&'b self, base: &'b BaseClassExpr, names: &mut Vec<&'b Expr>) {
+        match base {
+            BaseClassExpr::Name(_) => {}
+            BaseClassExpr::Attribute { value, .. } => self.collect_base_class_names(value, names),
+            BaseClassExpr::Subscript { value, slice, .. } => {
+                self.collect_base_class_names(value, names);
+                self.collect_type_expr_names(slice, names);
             }
         }
     }
 
-    /// Solve a `BindingLegacyTypeParam`, producing a `LegacyTypeParameterLookup` that tells the
-    /// caller whether the name is a type parameter and, if so, which `Quantified` to use.
-    ///
-    /// The binding's anchor names the definition and the name's position among the names that
-    /// the definition uses, so it is unique per (definition, TypeVar) pair: two functions that
-    /// both use an imported `T` get `Quantified`s with different identities even though they
-    /// share the same module-level `TypeVar` declaration.
-    pub(crate) fn solve_legacy_tparam(
-        &self,
-        binding: &BindingLegacyTypeParam,
-    ) -> LegacyTypeParameterLookup {
-        let maybe_parameter = self.legacy_tparam_value(binding);
-        let ty = maybe_parameter.ty();
-        match ty.as_type_var_like() {
-            Some(x) => {
-                let identity = QuantifiedIdentity::new(
-                    self.module().key(),
-                    binding.anchor,
-                    QuantifiedOrigin::ScopedLegacy(*x.decl()),
-                );
-                LegacyTypeParameterLookup::Parameter(Quantified::from_type_var_like(
-                    x, identity, self,
-                ))
+    /// Collect the names in the payloads of the shape comments on the type expression at
+    /// `range`, which are part of it.
+    fn collect_shape_comment_names<'b>(&'b self, range: TextRange, names: &mut Vec<&'b Expr>) {
+        for (target, comment) in self.bindings().shape_declarations.comment_targets.iter() {
+            if range.contains_range(*target) {
+                self.collect_type_expr_names(&comment.payload, names);
             }
-            None => LegacyTypeParameterLookup::NotParameter(ty.clone()),
+        }
+    }
+
+    /// Collect the names, and attributes of names (`foo.T`), in a type expression that could be
+    /// legacy type variables, in the order they appear. Names in positions that are not types,
+    /// like `Annotated` metadata, the arguments of a call or the base of `P.args`, are skipped.
+    fn collect_type_expr_names<'b>(&'b self, x: &'b Expr, names: &mut Vec<&'b Expr>) {
+        match x {
+            _ if self.bindings().in_annotated_metadata(x.range()) => {}
+            Expr::Name(_) => names.push(x),
+            Expr::Attribute(attribute) => {
+                let mut value = &*attribute.value;
+                while let Expr::Attribute(inner) = value {
+                    value = &inner.value;
+                }
+                if matches!(value, Expr::Name(_))
+                    && attribute.attr.id != "args"
+                    && attribute.attr.id != "kwargs"
+                {
+                    names.push(x);
+                }
+            }
+            Expr::Dict(dict) => {
+                for item in &dict.items {
+                    self.collect_type_expr_names(&item.value, names);
+                }
+            }
+            Expr::Lambda(_)
+            | Expr::ListComp(_)
+            | Expr::SetComp(_)
+            | Expr::DictComp(_)
+            | Expr::Generator(_)
+            | Expr::Call(_)
+            | Expr::Named(_)
+            | Expr::Yield(_)
+            | Expr::YieldFrom(_)
+            | Expr::StringLiteral(_) => {}
+            _ => x.recurse(&mut |x| self.collect_type_expr_names(x, names)),
+        }
+    }
+
+    /// The value of a name or an attribute of a name (`foo.T`) that a signature reads, if it
+    /// could be a legacy type variable: a name bound to a type variable or imported, or an
+    /// attribute of an imported module. Any other name, such as a class or a type alias, is not
+    /// solved, since solving it could need the type parameters being decided.
+    fn possible_legacy_type_var(&self, x: &Expr) -> Option<Type> {
+        let bindings = self.bindings();
+        let (name, attrs) = match x {
+            Expr::Name(name) => (name, Vec::new()),
+            Expr::Attribute(attribute) => {
+                let mut attrs = vec![&attribute.attr.id];
+                let mut value = &*attribute.value;
+                while let Expr::Attribute(inner) = value {
+                    attrs.push(&inner.attr.id);
+                    value = &inner.value;
+                }
+                let Expr::Name(name) = value else {
+                    unreachable!("only attributes of names are collected")
+                };
+                attrs.reverse();
+                (name, attrs)
+            }
+            _ => unreachable!("only names and attributes of names are collected"),
+        };
+        let (idx, binding) =
+            bindings.original_binding(bindings.read_target(ShortIdentifier::expr_name(name))?)?;
+        let possible = match binding {
+            // The `builtins` module defines no type variables.
+            Binding::Import(import) if import.module == ModuleName::builtins() => false,
+            Binding::Import(..) => true,
+            Binding::TypeVar(..) | Binding::ParamSpec(..) | Binding::TypeVarTuple(..) => {
+                attrs.is_empty()
+            }
+            Binding::Module(..) => !attrs.is_empty(),
+            _ => false,
+        };
+        if !possible {
+            return None;
+        }
+        // Errors in attribute lookup are reported where the annotation is interpreted.
+        Some(
+            attrs
+                .into_iter()
+                .fold(self.get_idx(idx).clone(), |acc, attr| {
+                    self.attr_infer(
+                        &acc,
+                        attr,
+                        TextRange::default(),
+                        &self.error_swallower(),
+                        None,
+                    )
+                })
+                .into_ty(),
+        )
+    }
+
+    /// The innermost definition whose body contains `range` and that has a legacy type variable
+    /// of the variable that `decl` declares as a type parameter.
+    fn enclosing_legacy_tparam(
+        &self,
+        range: TextRange,
+        decl: &TParamDecl,
+    ) -> Option<EnclosingLegacyTParam> {
+        let mut behind_class = false;
+        for scope in self.bindings().body_scopes(range) {
+            if let Some(key) = scope.legacy_tparams
+                && let Some(p) = self
+                    .get_idx(key)
+                    .all()
+                    .iter()
+                    .find(|p| self.is_legacy_tparam_of(&p.quantified, decl))
+            {
+                return Some(EnclosingLegacyTParam {
+                    quantified: p.quantified.clone(),
+                    of_class: scope.class.is_some(),
+                    behind_class,
+                });
+            }
+            behind_class |= scope.class.is_some();
+        }
+        None
+    }
+
+    /// Whether two legacy type variable declarations assign the same variable.
+    fn declare_same_variable(&self, x: &TParamDecl, y: &TParamDecl) -> bool {
+        if x == y {
+            return true;
+        }
+        if x.module != y.module {
+            return false;
+        }
+        let x_name = &self.declaration(x.module, x.id).qname;
+        let y_name = &self.declaration(y.module, y.id).qname;
+        x_name.id() == y_name.id() && x_name.parent() == y_name.parent()
+    }
+
+    /// Whether `q` is a legacy type parameter of the variable that `decl` declares.
+    fn is_legacy_tparam_of(&self, q: &Quantified, decl: &TParamDecl) -> bool {
+        matches!(&q.identity().origin, QuantifiedOrigin::ScopedLegacy(d) if self.declare_same_variable(d, decl))
+    }
+
+    /// The declaration of the legacy type variable that a value of type `ty` is, if any. A read
+    /// of a variable from a nested function joins all of its assignments, so for a variable that
+    /// two declarations assign it is one of them, or the union of both. A union with anything
+    /// else is not a type variable.
+    fn legacy_type_var_decl<'t>(&self, ty: &'t Type) -> Option<&'t TParamDecl> {
+        match ty {
+            Type::Union(union) => {
+                let mut decls = union
+                    .members
+                    .iter()
+                    .map(|member| member.as_type_var_like().map(|x| x.decl()));
+                let first = decls.next()??;
+                decls
+                    .all(|decl| decl.is_some_and(|decl| self.declare_same_variable(first, decl)))
+                    .then_some(first)
+            }
+            _ => Some(ty.as_type_var_like()?.decl()),
+        }
+    }
+
+    /// The type parameter that a legacy type variable of type `ty`, read at `range`, names, if
+    /// any. In the signature of a definition, the type variables that the definition declares
+    /// decide first. Otherwise the innermost body that can see one decides, which is also how a
+    /// definition decides that its type variable refers to an enclosing definition.
+    pub(crate) fn legacy_tparam_read(&self, ty: &Type, range: TextRange) -> Option<Quantified> {
+        let decl = self.legacy_type_var_decl(ty)?;
+        if let Some((key, parameters)) = self.bindings().signature_legacy_tparams(range) {
+            let tparams = self.get_idx(key);
+            let visible = if parameters {
+                tparams.in_parameters()
+            } else {
+                tparams.all()
+            };
+            if let Some(p) = visible
+                .iter()
+                .find(|p| self.is_legacy_tparam_of(&p.quantified, decl))
+            {
+                return Some(p.quantified.clone());
+            }
+        }
+        let enclosing = self.enclosing_legacy_tparam(range, decl)?;
+        enclosing.visible_in_body().then_some(enclosing.quantified)
+    }
+
+    /// Whether a type at `range` can use `q`. A PEP 695 type parameter of a class is in scope in
+    /// the class's header and body, including its methods, but not in a nested class, although
+    /// the nested class can see it at runtime.
+    fn scoped_class_tparam_in_scope(&self, q: &Quantified, range: TextRange) -> bool {
+        let identity = q.identity();
+        let (QuantifiedOrigin::Pep695(_), QuantifiedAnchor::Class(owner)) =
+            (&identity.origin, identity.anchor.anchor)
+        else {
+            return true;
+        };
+        let bindings = self.bindings();
+        let innermost_class = bindings.class_header(range).or_else(|| {
+            bindings
+                .body_scopes(range)
+                .find_map(|scope| Some(scope.class?.1))
+        });
+        innermost_class.is_none_or(|class| class == owner)
+    }
+
+    /// Replace the raw legacy type variables in `ty`, which are not in scope where `ty` is
+    /// written, with the type parameters of the definition whose key is `legacy` that they name.
+    pub(crate) fn quantify_raw_legacy_type_variables(
+        &self,
+        ty: &mut Type,
+        legacy: Idx<KeyLegacyTypeParams>,
+    ) {
+        let tparams = self.get_idx(legacy);
+        ty.transform_types_in_type_variable_positions(&mut |t| {
+            if t.is_raw_legacy_type_variable()
+                && let Some(x) = t.as_type_var_like()
+                && let Some(p) = tparams
+                    .all()
+                    .iter()
+                    .find(|p| self.is_legacy_tparam_of(&p.quantified, x.decl()))
+            {
+                *t = p.quantified.clone().to_type(self.heap);
+            }
+        });
+    }
+
+    /// The legacy type parameters of a definition that may have some.
+    pub(crate) fn legacy_type_params(
+        &self,
+        key: Option<Idx<KeyLegacyTypeParams>>,
+    ) -> impl Iterator<Item = Quantified> {
+        key.into_iter()
+            .flat_map(|key| self.get_idx(key).quantifieds().cloned())
+    }
+
+    /// Report a PEP 695 type parameter that has the name of a legacy type parameter of an
+    /// enclosing definition. Only a type variable read by name binds a name that the PEP 695
+    /// type parameter can shadow; `foo.T` binds none.
+    fn check_type_parameter_shadows_legacy_tparam(
+        &self,
+        name: &Name,
+        range: TextRange,
+        errors: &ErrorCollector,
+    ) {
+        let shadows = self.bindings().body_scopes(range).any(|scope| {
+            scope.legacy_tparams.is_some_and(|key| {
+                self.get_idx(key)
+                    .all()
+                    .iter()
+                    .any(|p| p.names.contains(name))
+            })
+        });
+        if shadows {
+            self.error(
+                errors,
+                range,
+                ErrorKind::InvalidTypeVar,
+                format!(
+                    "Type parameter `{name}` shadows a type parameter of the same name from an enclosing scope"
+                ),
+            );
         }
     }
 
@@ -845,6 +1289,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     } else {
                         annotation
                     },
+                }
+            }
+            BindingAnnotation::ClassDocstringParam(name, shared, legacy_tparams) => {
+                let mut annotation = self.get_idx(*shared).annotation.clone();
+                if let Some(ty) = &mut annotation.ty {
+                    self.quantify_raw_legacy_type_variables(ty, *legacy_tparams);
+                }
+                AnnotationWithTarget {
+                    target: AnnotationTarget::Param(name.clone()),
+                    annotation,
                 }
             }
             BindingAnnotation::SpecialForm(target, sf) => AnnotationWithTarget {
@@ -1671,7 +2125,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     fn tvars_to_tparams_for_type_alias_type(
         &self,
         exprs: &Vec<Expr>,
-        legacy_params: &[Idx<KeyLegacyTypeParam>],
+        legacy_params: Idx<KeyLegacyTypeParams>,
         anchor: QuantifiedAnchor,
         range: TextRange,
         errors: &ErrorCollector,
@@ -1722,8 +2176,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
         }
         let mut legacy_params = self
-            .create_legacy_type_params(legacy_params)
-            .into_iter()
+            .legacy_type_params(Some(legacy_params))
             .map(|param| (param.name().clone(), param))
             .collect::<SmallMap<_, _>>();
         // `legacy_params` contains the tparams (built via solve_legacy_tparam) actually used in
@@ -2079,7 +2532,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 // Handle type params from `TypeAliasType(type_params=...)`.
                 self.tvars_to_tparams_for_type_alias_type(
                     type_params,
-                    legacy_params,
+                    *legacy_params,
                     anchor,
                     range,
                     errors,
@@ -2088,7 +2541,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             TypeAliasParams::Legacy(Some(legacy_tparams)) => {
                 // Collect type params that appear in a legacy type alias that we were able to detect
                 // syntactically in the bindings phase.
-                self.create_legacy_type_params(legacy_tparams)
+                self.legacy_type_params(Some(*legacy_tparams)).collect()
             }
             TypeAliasParams::Legacy(None) => {
                 // Collect type params that appear in a legacy type alias that we needed type
@@ -2154,44 +2607,18 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 legacy_params,
             } => self.tvars_to_tparams_for_type_alias_type(
                 tparams,
-                legacy_params,
+                *legacy_params,
                 QuantifiedAnchor::TypeAlias(index),
                 range,
                 &errors,
             ),
-            TypeAliasParams::Legacy(Some(tparams)) => self.create_legacy_type_params(tparams),
+            TypeAliasParams::Legacy(Some(tparams)) => {
+                self.legacy_type_params(Some(*tparams)).collect()
+            }
             TypeAliasParams::Legacy(None) => Vec::new(),
             TypeAliasParams::Scoped(tparams) => self.scoped_type_params(tparams.as_ref()),
         };
         Arc::new(self.validated_tparams(range, params, TParamsSource::TypeAlias, &errors))
-    }
-
-    fn create_legacy_type_params(&self, keys: &[Idx<KeyLegacyTypeParam>]) -> Vec<Quantified> {
-        keys.iter()
-            .filter_map(|key| {
-                if let LegacyTypeParamSource::ParamKeyed(def_key) =
-                    &self.bindings().get(*key).source
-                    && matches!(
-                        self.bindings().get(*def_key),
-                        Binding::TypeAlias(..) | Binding::TypeAliasRef(..)
-                    )
-                {
-                    // In the bindings phase, we were unable to determine whether this key
-                    // pointed to a legacy type parameter, so we created a
-                    // BindingLegacyTypeParam to defer the decision until the answers
-                    // phase. We now know that this is a type alias, so we can immediately
-                    // return None to indicate that this isn't a type param. Importantly,
-                    // we skip solving the binding to avoid a cycle in a recursive alias:
-                    //     Json = <blah> | list["Json"]
-                    //                           ^^^^
-                    //                           skip solving this binding so we don't try
-                    //                           to solve for Json while solving for Json
-                    None
-                } else {
-                    self.get_idx(*key).parameter().cloned()
-                }
-            })
-            .collect()
     }
 
     /// Identify the first overflowing declaration in a chain of repeated tuple
@@ -2403,34 +2830,46 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    fn context_value_exit(
+    /// The types `__exit__` is called with for an exception: its class, the exception and its
+    /// traceback.
+    fn context_exit_exception_types(&self) -> [Type; 3] {
+        [
+            self.heap.mk_type_of(
+                self.heap
+                    .mk_class_type(self.stdlib.base_exception().clone()),
+            ),
+            self.heap
+                .mk_class_type(self.stdlib.base_exception().clone()),
+            self.heap
+                .mk_class_type(self.stdlib.traceback_type().clone()),
+        ]
+    }
+
+    /// Call `__exit__` or `__aexit__` of `context_manager_type` with `args`, and unwrap the result
+    /// if async. `call_errors` gets the errors of the call itself, and `errors` the error of an
+    /// `__aexit__` whose result is not awaitable.
+    fn call_context_exit(
         &self,
         context_manager_type: &Type,
         kind: IsAsync,
         range: TextRange,
+        args: &[CallArg],
+        call_errors: &ErrorCollector,
         errors: &ErrorCollector,
         context: Option<&dyn Fn() -> ErrorContext>,
-    ) -> ContextExit {
-        // Call `__exit__` or `__aexit__` and unwrap the results if async, swallowing any errors from the call itself
-        let call_exit = |exit_arg_types, swallow_errors| match kind {
-            IsAsync::Sync => self.call_method_or_error(
-                context_manager_type,
-                &kind.context_exit_dunder(),
-                range,
-                exit_arg_types,
-                &[],
-                swallow_errors,
-                context,
-            ),
-            IsAsync::Async => match self.unwrap_awaitable(&self.call_method_or_error(
-                context_manager_type,
-                &kind.context_exit_dunder(),
-                range,
-                exit_arg_types,
-                &[],
-                swallow_errors,
-                context,
-            )) {
+    ) -> Type {
+        let result = self.call_method_or_error(
+            context_manager_type,
+            &kind.context_exit_dunder(),
+            range,
+            args,
+            &[],
+            call_errors,
+            context,
+        );
+        match kind {
+            IsAsync::Sync => result,
+            IsAsync::Async => match self.unwrap_awaitable(&result) {
                 Some(ty) => ty,
                 // We emit this error directly, since it's different from type checking the arguments
                 None => self.error_with_context(
@@ -2441,18 +2880,29 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     context,
                 ),
             },
+        }
+    }
+
+    fn context_value_exit(
+        &self,
+        context_manager_type: &Type,
+        kind: IsAsync,
+        range: TextRange,
+        errors: &ErrorCollector,
+        context: Option<&dyn Fn() -> ErrorContext>,
+    ) -> ContextExit {
+        let call_exit = |exit_arg_types, swallow_errors| {
+            self.call_context_exit(
+                context_manager_type,
+                kind,
+                range,
+                exit_arg_types,
+                swallow_errors,
+                errors,
+                context,
+            )
         };
-        let base_exception_class_type = self.heap.mk_type_of(
-            self.heap
-                .mk_class_type(self.stdlib.base_exception().clone()),
-        );
-        let arg1 = base_exception_class_type;
-        let arg2 = self
-            .heap
-            .mk_class_type(self.stdlib.base_exception().clone());
-        let arg3 = self
-            .heap
-            .mk_class_type(self.stdlib.traceback_type().clone());
+        let [arg1, arg2, arg3] = self.context_exit_exception_types();
         let exit_with_error_args = [
             CallArg::ty(&arg1, range),
             CallArg::ty(&arg2, range),
@@ -2943,6 +3393,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
         if let Binding::PromoteForward(fwd) = binding {
             return SolveResult::Answer(self.resolve_promote_forward(*fwd));
+        }
+        if let Binding::TypeParameter(tp) = binding {
+            self.check_type_parameter_shadows_legacy_tparam(&tp.name, range, errors);
         }
         // Inline first-use pinning for NameAssign.
         let mut type_info = if let Binding::NameAssign(na) = binding
@@ -3739,14 +4192,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 // Everything from the first gate that cannot be passed is dead, so report from
                 // there; later gates describe code that region already covers.
                 let closed = |gate: &SuiteGate| match &gate.condition {
-                    GateCondition::ManagerSuppresses { contexts, kind } => {
-                        contexts.iter().all(|context| {
-                            self.context_manager_definitely_does_not_suppress(
-                                self.get_idx(*context).ty(),
-                                *kind,
-                            )
-                        })
-                    }
+                    GateCondition::ManagerSuppresses { exits } => exits
+                        .iter()
+                        .all(|exit| self.exit_never_suppresses(self.get_idx(*exit).ty())),
                     GateCondition::ExpressionReturns { result } => self.statement_diverges(*result),
                     GateCondition::SomePathReturns { last_exprs } => last_exprs
                         .iter()
@@ -3775,7 +4223,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         .emit();
                 }
             }
-            BindingExpect::BranchSuiteReachability(branches) => {
+            BindingExpect::BranchSuiteReachability {
+                suites,
+                skipped_tests,
+            } => {
+                for test in skipped_tests {
+                    self.check_bool_expr(test, false, errors);
+                }
                 // An `if` or `elif` suite runs when its own test is true, and an `else` suite
                 // when the latest test is false. A chain whose first test has type `Never` is in
                 // code that control never reaches or that narrowing rules out, so none of its
@@ -3784,7 +4238,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 // being reported.
                 let mut chain_reached = None;
                 let mut previous = None;
-                for branch in branches {
+                for branch in suites {
                     if let Some(test) = branch.test {
                         let ty = match self.bindings().get(test) {
                             Binding::BranchTest(x) => self.check_bool_expr(&x.test, false, errors),
@@ -3952,6 +4406,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 expr,
                 problem,
             } => {
+                // The class-scope fallback already reports a class-body name that is not a type.
+                if self.bindings().class_scope_fallback(range).is_some() {
+                    let read = self.get_read(ShortIdentifier::from_text_range(range));
+                    if self.class_scope_fallback(read.ty(), range).is_some() {
+                        return EmptyAnswer;
+                    }
+                }
                 // A call expression is exempt if its result is a type-like
                 // value (TypeVar, class metatype) or its callable is a class
                 // constructor. Non-call expressions are never exempt.
@@ -4590,18 +5051,18 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         binding: &BindingTParams,
         errors: &ErrorCollector,
     ) -> TParams {
-        if binding.legacy_tparams.is_empty() {
-            self.calculate_class_tparams_no_legacy(
-                &binding.name,
-                binding.scoped_type_params.as_deref(),
-                errors,
-            )
-        } else {
+        if let Some(legacy_tparams) = binding.legacy_tparams {
             self.calculate_class_tparams(
                 &binding.name,
                 binding.scoped_type_params.as_deref(),
-                &binding.generic_bases,
-                &binding.legacy_tparams,
+                binding.bases,
+                legacy_tparams,
+                errors,
+            )
+        } else {
+            self.calculate_class_tparams_no_legacy(
+                &binding.name,
+                binding.scoped_type_params.as_deref(),
                 errors,
             )
         }
@@ -4958,6 +5419,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             NarrowOp::And(ops) | NarrowOp::Or(ops) => {
                 ops.iter().find_map(Self::extract_facet_from_op)
             }
+            NarrowOp::JoinBranch(narrow) => Self::extract_facet_from_op(&narrow.op),
         }
     }
 
@@ -5034,6 +5496,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         match self.bindings().get(key) {
             BindingAnnotation::AnnotateExpr(_, expr, _, _)
             | BindingAnnotation::DocstringParam(_, expr) => Some(expr.range()),
+            BindingAnnotation::ClassDocstringParam(_, shared, _) => self.annotation_range(*shared),
             BindingAnnotation::SpecialForm(..) => None,
         }
     }
@@ -5232,7 +5695,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         annot_key: Option<(AnnotationStyle, Idx<KeyAnnotation>)>,
         receiver_idx: Option<Idx<Key>>,
         expr: &Expr,
-        legacy_tparams: &Option<Box<[Idx<KeyLegacyTypeParam>]>>,
         is_in_function_scope: bool,
         class_key: Option<Idx<KeyClass>>,
         attrs_field_specifier: Option<AttrsSpecifier>,
@@ -5338,7 +5800,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             self.wrap_type_alias(
                 name,
                 Cow::Owned(ta),
-                &TypeAliasParams::Legacy(legacy_tparams.clone()),
+                &TypeAliasParams::Legacy(None),
                 None,
                 expr.range(),
                 errors,
@@ -5376,8 +5838,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 implicit_return,
                 yields,
                 yield_froms,
+                is_generator,
             } => {
-                let is_generator = !(yields.is_empty() && yield_froms.is_empty());
                 let returns = returns.iter().map(|k| self.get_idx(*k).ty().clone());
                 let implicit_return = self.get_idx(*implicit_return);
                 // TODO: It should always be a no-op to include a `Type::Never` in unions, but
@@ -5422,7 +5884,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         &any,
                     )
                 };
-                if is_generator {
+                if *is_generator {
                     let yield_ty = self.unions({
                         let yield_tys =
                             yields.iter().map(|idx| self.get_idx(*idx).yield_ty.clone());
@@ -5754,49 +6216,47 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         );
     }
 
-    /// Whether an exception raised inside a `with` body may be suppressed by the
-    /// context manager, per
+    /// What the `__exit__` (`__aexit__` if async) of `context_manager_type` returns when called
+    /// with an exception, with any errors from the call swallowed.
+    fn context_exit_with_exception(&self, context_manager_type: &Type, kind: IsAsync) -> Type {
+        let range = TextRange::default();
+        let [arg1, arg2, arg3] = self.context_exit_exception_types();
+        self.call_context_exit(
+            context_manager_type,
+            kind,
+            range,
+            &[
+                CallArg::ty(&arg1, range),
+                CallArg::ty(&arg2, range),
+                CallArg::ty(&arg3, range),
+            ],
+            &self.error_swallower(),
+            &self.error_swallower(),
+            None,
+        )
+    }
+
+    /// Whether an exception raised inside a `with` body may be suppressed by the context manager
+    /// whose `__exit__` returns `exit` for it (see `Binding::ContextExit`), per
     /// https://typing.python.org/en/latest/spec/exceptions.html#context-managers.
-    fn context_manager_suppresses(&self, context_manager_type: &Type, kind: IsAsync) -> bool {
-        let exit = self
-            .context_value_exit(
-                context_manager_type,
-                kind,
-                TextRange::default(),
-                &self.error_swallower(),
-                None,
-            )
-            .with_exception;
-        match &exit {
+    fn exit_may_suppress(&self, exit: &Type) -> bool {
+        match exit {
             Type::Literal(lit) if let Lit::Bool(b) = lit.value => b,
             Type::ClassType(cls) => cls == self.stdlib.bool(),
             _ => false, // Default to assuming exceptions are not suppressed
         }
     }
 
-    /// Whether `__exit__` is known not to suppress exceptions.
+    /// Whether an `__exit__` that returns `exit` for an exception is known not to suppress it.
     ///
-    /// This is deliberately not the negation of `context_manager_suppresses`. That predicate
+    /// This is deliberately not the negation of `exit_may_suppress`. That predicate
     /// answers "definitely suppresses" and treats everything it cannot interpret as
     /// non-suppressing, which is the right default when inferring an implicit return but the
     /// wrong one for claiming code is dead: a gradual, erroneous, or merely unusual `__exit__`
     /// would then be read as proof. Here anything we cannot interpret answers `false`, so both
     /// predicates default to "cannot tell" and a diagnostic never rests on an unread type.
-    fn context_manager_definitely_does_not_suppress(
-        &self,
-        context_manager_type: &Type,
-        kind: IsAsync,
-    ) -> bool {
-        let exit = self
-            .context_value_exit(
-                context_manager_type,
-                kind,
-                TextRange::default(),
-                &self.error_swallower(),
-                None,
-            )
-            .with_exception;
-        match &exit {
+    fn exit_never_suppresses(&self, exit: &Type) -> bool {
+        match exit {
             Type::None => true,
             Type::Literal(lit) if let Lit::Bool(b) = lit.value => !b,
             Type::ClassType(cls) => cls == self.stdlib.none_type(),
@@ -5875,13 +6335,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             DivergenceQuestion::DeadCode => self.statement_is_a_diverging_call(k),
                         }
                 }
-                LastStmt::With(kind) => match question {
-                    DivergenceQuestion::ImplicitReturn => {
-                        !self.context_manager_suppresses(e.ty(), *kind)
-                    }
-                    DivergenceQuestion::DeadCode => {
-                        self.context_manager_definitely_does_not_suppress(e.ty(), *kind)
-                    }
+                LastStmt::With(_) => match question {
+                    DivergenceQuestion::ImplicitReturn => !self.exit_may_suppress(e.ty()),
+                    DivergenceQuestion::DeadCode => self.exit_never_suppresses(e.ty()),
                 },
                 // A `match` with no irrefutable case is passed only when some value escapes
                 // every pattern. That is the proof behind `unreachable-match-case` and the
@@ -6941,7 +7397,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // `__init__.py`-defined name and a submodule of the same name
         // exist, Python prefers the submodule).
         if !is_self_import && self.exports.export_exists(m, name) {
-            if self.exports.is_implicit_reexport(m, name) && !fallback.is_unreachable {
+            if self.exports.is_implicit_reexport(m, name) {
                 errors
                     .error_builder(
                         fallback.diagnostic.range,
@@ -6961,8 +7417,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             FindingOrError::Finding(finding) => {
                 // The statement's `Binding::Module` reports the parent's error. Suppress
                 // only the same diagnostic kind, not independent submodule failures.
-                if !fallback.is_unreachable
-                    && let Some(error) = &finding.error
+                if let Some(error) = &finding.error
                     && self
                         .exports
                         .module_exists(m)
@@ -7014,15 +7469,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             FindingOrError::Finding(_) => {}
         }
         if matches!(submodule_error, FindError::MissingImport(..)) {
-            if !fallback.is_unreachable {
-                errors
-                    .error_builder(
-                        fallback.diagnostic.range,
-                        ErrorKind::MissingModuleAttribute,
-                        format!("Could not import `{name}` from `{m}`"),
-                    )
-                    .emit();
-            }
+            errors
+                .error_builder(
+                    fallback.diagnostic.range,
+                    ErrorKind::MissingModuleAttribute,
+                    format!("Could not import `{name}` from `{m}`"),
+                )
+                .emit();
             self.heap.mk_any(AnyStyle::MissingImport)
         } else {
             self.heap.mk_any_implicit()
@@ -7120,18 +7573,30 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if let [branch] = branches {
             return self.get_idx(branch.value_key).clone();
         }
-        self.join_phi_answers(
-            self.phi_branch_answers(branches)
-                .map(|(_, answer)| answer.clone())
-                .collect(),
-            join_style.map(|idx| self.get_idx(*idx)),
-            written_facets,
-        )
+        let answers: Vec<TypeInfo> = self
+            .phi_branch_answers(branches)
+            .map(|(_, answer)| answer.clone())
+            .collect();
+        // A join leaves out the answers whose type is `Never`, and with one answer left, that
+        // answer is the join whatever the base and the writes are, so they are solved only for a
+        // join of two answers or more.
+        let (base, written_facets) = if answers
+            .iter()
+            .filter(|answer| !answer.ty().is_never())
+            .count()
+            < 2
+        {
+            (JoinStyle::SimpleMerge, None)
+        } else {
+            (join_style.map(|idx| self.get_idx(*idx)), written_facets)
+        };
+        self.join_phi_answers(answers, base, written_facets, &|ts| self.unions(ts))
     }
 
     /// Join the answers of a phi's branches, given the answer of its base and the writes to the
     /// facets of its name that the branches made since the base. The facets the writes wrote, with
     /// their chains resolved as the writes' own answers resolve them, join as reassignments.
+    /// `union_types` joins each type, so a loop's head can widen the tuples that grow on each pass.
     /// The `#[inline(never)]` annotation is intentional: solving a phi solves the phis before it,
     /// so the stack frame of `binding_to_type_info_phi` repeats down long chains of phis.
     #[inline(never)]
@@ -7140,6 +7605,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         answers: Vec<TypeInfo>,
         base: JoinStyle<&TypeInfo>,
         written_facets: Option<WrittenFacetsId>,
+        union_types: &dyn Fn(Vec<Type>) -> Type,
     ) -> TypeInfo {
         let written_facets = written_facets.map(|id| {
             let mut written = WrittenFacets::default();
@@ -7180,14 +7646,38 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
             written
         });
+        // A join has no position of its own, so the facets of its base are looked up at a
+        // synthesized one, as narrowing looks up attributes.
+        let facet_ty = |info: &TypeInfo, facets: &Vec1<FacetKind>| {
+            self.get_facet_chain_type(info, &FacetChain::new(facets.clone()), TextRange::default())
+        };
         TypeInfo::join(
             answers,
-            &|ts| self.unions(ts),
+            &union_types,
             &|got, want| self.is_subset_eq(got, want),
             self,
-            base,
+            base.map(|info| JoinBase {
+                info,
+                facet_ty: &facet_ty,
+            }),
             written_facets.as_ref(),
         )
+    }
+
+    /// Whether some branch of the `Binding::Phi` at `phi` whose value is one of `values` reaches its
+    /// join, and no other branch does, deciding reach as `phi_branch_answers` does.
+    pub(crate) fn only_live_branches(&self, phi: Idx<Key>, values: &[Idx<Key>]) -> bool {
+        let Binding::Phi(_, branches, _) = self.bindings().get(phi) else {
+            unreachable!("a narrow through a join's branches names a phi")
+        };
+        let filtered = branches.len() > 1;
+        let reaches = |info: &&BranchInfo| {
+            !filtered || info.reach.is_none_or(|path| self.label_path_reaches(path))
+        };
+        let (holding, others): (Vec<_>, Vec<_>) = branches
+            .iter()
+            .partition(|info| values.contains(&info.value_key));
+        holding.iter().any(reaches) && !others.iter().any(reaches)
     }
 
     /// The answers of the branches that a `Phi` joins, each with its branch. A single branch is
@@ -7218,13 +7708,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Handle `Binding::LoopPhi` in binding_to_type_info - join loop branches.
     /// The `#[inline(never)]` annotation is intentional to reduce stack frame size.
     #[inline(never)]
-    fn binding_to_type_info_loop_phi(
-        &self,
-        default: Idx<Key>,
-        ks: &SmallSet<Idx<Key>>,
-    ) -> TypeInfo {
+    fn binding_to_type_info_loop_phi(&self, phi: &LoopPhi) -> TypeInfo {
         // We force the default first so that if we hit a recursive case it is already available
-        self.get_idx(default);
+        self.get_idx(phi.prior);
+        let ks = &phi.branches;
         // Then solve the phi like a regular Phi binding
         if ks.len() == 1 {
             self.get_idx(*ks.first().unwrap()).clone()
@@ -7244,9 +7731,19 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     }
                 })
                 .collect::<Vec<_>>();
+            let union_types = |ts| widen_loop_tuples(self.unions(ts), self, self.heap);
+            if let Some(written_facets) = phi.written_facets {
+                // Every back edge keeps the value entering the loop, so the phi narrows it.
+                return self.join_phi_answers(
+                    type_infos,
+                    JoinStyle::NarrowOf(self.get_idx(phi.entering)),
+                    Some(written_facets),
+                    &union_types,
+                );
+            }
             TypeInfo::join(
                 type_infos,
-                &|ts| widen_loop_tuples(self.unions(ts), self, self.heap),
+                &union_types,
                 &|got, want| self.is_subset_eq(got, want),
                 self,
                 JoinStyle::SimpleMerge,
@@ -7291,18 +7788,24 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if let Some(ty) = &res.target_type {
             self.record_type_trace(attr.range, ty);
         }
-        if let Some((identifier, unresolved_chain)) =
-            identifier_and_chain_for_expr(&Expr::Attribute(attr.clone()))
+        self.type_info_after_facet_store(&Expr::Attribute(attr.clone()), res.narrowed)
+    }
+
+    /// The value of the name that a store to the facet `target`, an attribute or an item, goes
+    /// through, once the store has narrowed the facet to `narrowed`, or has forgotten the facet's
+    /// narrow if `narrowed` is `None`.
+    fn type_info_after_facet_store(&self, target: &Expr, narrowed: Option<Type>) -> TypeInfo {
+        if let Some((identifier, unresolved_chain)) = identifier_and_chain_for_expr(target)
             && let Some(chain) = self.resolve_facet_chain(unresolved_chain)
         {
             // Note that the value we are doing `self.get` on is the same one we did in infer_expr, which is a bit sad.
             // But avoiding the duplicate get/clone would require us to duplicate some of infer_expr here, which might
             // fall out of sync.
             let mut type_info = self.get_read(ShortIdentifier::new(&identifier)).clone();
-            type_info.update_for_assignment(chain.facets(), res.narrowed);
+            type_info.update_for_assignment(chain.facets(), narrowed);
             type_info
         } else if let Some((identifier, unresolved_facets)) =
-            identifier_and_chain_prefix_for_expr(&Expr::Attribute(attr.clone()))
+            identifier_and_chain_prefix_for_expr(target)
         {
             // If the chain contains an unknown subscript index, we clear narrowing for
             // all indexes of its parent. If any facet in the prefix can't be resolved,
@@ -7322,6 +7825,25 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             // Placeholder: in this case, we're assigning to an anonymous base and the
             // type info will not propagate anywhere.
             TypeInfo::of_ty(self.heap.mk_never())
+        }
+    }
+
+    /// The answer that a store to an attribute or an item gives back, in the cold iteration of a
+    /// cycle, to a read that reaches it while it is being solved: the value the store goes
+    /// through, with the stored facet's narrow forgotten. That value is bound before the store,
+    /// so it does not depend on the cycle through the store. A recursive placeholder would be
+    /// forced to `Unknown`, which would spread to the value's type and to every facet of every
+    /// value derived from it, and would take an iteration to drain out for each read of a
+    /// previous answer on the way.
+    pub(crate) fn cold_placeholder_of_store(&self, binding: &Binding) -> Option<TypeInfo> {
+        match binding {
+            Binding::AssignToAttribute(x) => {
+                Some(self.type_info_after_facet_store(&Expr::Attribute(x.attr.clone()), None))
+            }
+            Binding::AssignToSubscript(x) => {
+                Some(self.type_info_after_facet_store(&Expr::Subscript(x.0.clone()), None))
+            }
+            _ => None,
         }
     }
 
@@ -7351,35 +7873,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 None
             }
         };
-        if let Some((identifier, unresolved_chain)) =
-            identifier_and_chain_for_expr(&Expr::Subscript(subscript.clone()))
-            && let Some(chain) = self.resolve_facet_chain(unresolved_chain)
-        {
-            let mut type_info = self.get_read(ShortIdentifier::new(&identifier)).clone();
-            type_info.update_for_assignment(chain.facets(), narrowed);
-            type_info
-        } else if let Some((identifier, unresolved_facets)) =
-            identifier_and_chain_prefix_for_expr(&Expr::Subscript(subscript.clone()))
-        {
-            // If the chain contains an unknown subscript index, we clear narrowing for
-            // all indexes of its parent. If any facet in the prefix can't be resolved,
-            // we give up on narrowing.
-            let mut facets = Vec::new();
-            for unresolved in unresolved_facets {
-                if let Some(resolved) = self.resolve_facet_kind(unresolved) {
-                    facets.push(resolved)
-                } else {
-                    break;
-                }
-            }
-            let mut type_info = self.get_read(ShortIdentifier::new(&identifier)).clone();
-            type_info.invalidate_all_indexes_for_assignment(&facets);
-            type_info
-        } else {
-            // Placeholder: in this case, we're assigning to an anonymous base and the
-            // type info will not propagate anywhere.
-            TypeInfo::of_ty(self.heap.mk_never())
-        }
+        self.type_info_after_facet_store(&Expr::Subscript(subscript.clone()), narrowed)
     }
 
     /// Whether post-assignment narrowing of `arm[k]` to the assigned value is
@@ -7474,98 +7968,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         type_info
     }
 
-    /// Handle `Binding::PossibleLegacyTParam` in binding_to_type_info.
-    /// The `#[inline(never)]` annotation is intentional to reduce stack frame size.
-    #[inline(never)]
-    fn binding_to_type_info_possible_legacy_tparam(
-        &self,
-        key: Idx<KeyLegacyTypeParam>,
-        has_scoped_tparams: bool,
-        shadows_enclosing_annotation_scope: bool,
-        errors: &ErrorCollector,
-    ) -> TypeInfo {
-        let resolve = |key: Idx<KeyLegacyTypeParam>| match self.get_idx(key) {
-            LegacyTypeParameterLookup::Parameter(p) => {
-                // This class or function has scoped (PEP 695) type parameters. Mixing legacy-style parameters is an error.
-                if has_scoped_tparams {
-                    let tparam_key = self.bindings().idx_to_key(key);
-                    self.error(
-                        errors,
-                        tparam_key.range(),
-                        ErrorKind::InvalidTypeVar,
-                        format!(
-                            "Type parameter `{}` is not included in the type parameter list",
-                            self.module().display(&tparam_key.0)
-                        ),
-                    );
-                }
-                if shadows_enclosing_annotation_scope {
-                    let tparam_key = self.bindings().idx_to_key(key);
-                    self.error(
-                        errors,
-                        tparam_key.range(),
-                        ErrorKind::InvalidTypeVar,
-                        format!(
-                            "Type parameter `{}` shadows a type parameter of the same name from an enclosing scope",
-                            self.module().display(&tparam_key.0)
-                        ),
-                    );
-                }
-                p.clone().to_value()
-            }
-            LegacyTypeParameterLookup::NotParameter(ty) => ty.clone(),
-        };
-        match &self.bindings().get(key).source {
-            LegacyTypeParamSource::ParamKeyed(_) => TypeInfo::of_ty(resolve(key)),
-            LegacyTypeParamSource::ModuleKeyed(binding) => {
-                // `base` points at a module whose attr chain may end in a legacy type
-                // variable that needs to be replaced with a QuantifiedValue. Since the
-                // binding is for the module itself, we use the mechanism for attribute
-                // ("facet") type narrowing to change the type produced when the final
-                // attr is accessed.
-                let mut module = (*self.get_idx(binding.base)).clone();
-                let ty = resolve(key);
-                if matches!(ty, Type::QuantifiedValue(_)) {
-                    let facets = binding
-                        .attrs
-                        .mapped_ref(|a| FacetKind::Attribute(a.clone()));
-                    module = module.with_narrow(&facets, ty);
-                }
-                module
-            }
-        }
-    }
-
-    /// Report a reference to a type parameter from an outer class.
-    ///
-    /// Kept out of line to reduce the stack frame of `binding_to_type_info`.
-    #[inline(never)]
-    fn binding_to_type_info_outer_class_type_parameter(
-        &self,
-        source: Idx<Key>,
-        range: TextRange,
-        errors: &ErrorCollector,
-    ) -> TypeInfo {
-        let name = match self.bindings().get(source) {
-            Binding::TypeParameter(tp) => &tp.name,
-            Binding::PossibleLegacyTParam(legacy_tparam, ..) => {
-                // Preserve the raw legacy TypeVar here. Consumers of type parameter lists detect
-                // and report out-of-scope legacy TypeVars.
-                return self
-                    .get_idx(self.bindings().get(*legacy_tparam).idx())
-                    .clone();
-            }
-            binding => unreachable!("out-of-scope type parameter source is {binding:?}"),
-        };
-        self.error(
-            errors,
-            range,
-            ErrorKind::InvalidTypeVar,
-            format!("Type variable `{name}` is not in scope"),
-        );
-        TypeInfo::of_ty(self.heap.mk_any_error())
-    }
-
     /// Handle `Binding::NameAssign` in binding_to_type_info - process name assignment with dict facets.
     /// The `#[inline(never)]` annotation is intentional to reduce stack frame size.
     #[inline(never)]
@@ -7612,7 +8014,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             Binding::Phi(join_style, branches, written_facets) => {
                 self.binding_to_type_info_phi(join_style, branches, *written_facets)
             }
-            Binding::LoopPhi(phi) => self.binding_to_type_info_loop_phi(phi.prior, &phi.branches),
+            Binding::LoopPhi(phi) => self.binding_to_type_info_loop_phi(phi),
+            Binding::Gated(x) => {
+                let (gate, key) = **x;
+                if self.get_idx(gate).ty().is_never() {
+                    TypeInfo::of_ty(self.heap.mk_never())
+                } else {
+                    self.get_idx(key).clone()
+                }
+            }
             Binding::NameAssign(x) => {
                 // Receiver-constrained class assignments behave like
                 // annotated names: the implicit class receiver pins the
@@ -7637,19 +8047,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
             Binding::Delete(x) => self.binding_to_type_info_delete(x, errors),
             Binding::ClearFacets(x) => self.binding_to_type_info_clear_facets(x.0, x.1.as_deref()),
-            Binding::OuterClassTypeParameter(source, range) => {
-                self.binding_to_type_info_outer_class_type_parameter(*source, *range, errors)
-            }
-            Binding::PossibleLegacyTParam(
-                legacy_tparam,
-                has_scoped_tparams,
-                shadows_enclosing_annotation_scope,
-            ) => self.binding_to_type_info_possible_legacy_tparam(
-                *legacy_tparam,
-                *has_scoped_tparams,
-                *shadows_enclosing_annotation_scope,
-                errors,
-            ),
             _ => {
                 // All other Bindings model `Type` level operations where we do not
                 // propagate any attribute narrows.
@@ -7777,8 +8174,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let base = self.expr_infer(&subscript.value, errors);
         self.record_typed_dict_key_index(&base, &subscript.slice);
         let slice_ty = self.expr_infer(&subscript.slice, errors);
-        let assigned_ty = self.distribute_over_union(&base, |base| {
-            self.distribute_over_union(&slice_ty, |key| {
+        let assigned_ty = self.distribute_over_union_or_never(&base, |base| {
+            self.distribute_over_union_or_never(&slice_ty, |key| {
                 match (base, key) {
                     (Type::ClassType(typed_dict), key)
                         if self.is_typed_dict_class(typed_dict.class_object())
@@ -7813,6 +8210,18 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             subscript.range(),
                             errors,
                         )
+                    }
+                    // A `Never` key does not determine a field, so only the value's own errors
+                    // are reported.
+                    (Type::ClassType(typed_dict), Type::Never(_))
+                        if self.is_typed_dict_class(typed_dict.class_object()) =>
+                    {
+                        match value {
+                            ExprOrBinding::Expr(e) => self.expr_infer(e, errors),
+                            ExprOrBinding::Binding(b) => {
+                                self.solve_binding(b, subscript.range, errors).into_ty()
+                            }
+                        }
                     }
                     // An anonymous TypedDict has no required or read-only keys, and its extra
                     // items type is the union of its field types, so any string key can be
@@ -7950,8 +8359,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// finds with `Any` so they do not leak into later phases and produce follow-on errors.
     ///
     /// Raw legacy TypeVars indicate out-of-scope usage — in-scope ones are replaced with
-    /// `Quantified` by `LegacyTParamCollector`, and ones a callable annotation implicitly binds are
-    /// promoted by `wrap_callable_legacy_typevars`.
+    /// `Quantified` where they are interpreted as types (see `legacy_tparam_read`), and ones a
+    /// callable annotation implicitly binds are promoted by `wrap_callable_legacy_typevars`.
     pub(crate) fn check_legacy_typevar_scoping(
         &self,
         ty: &mut Type,
@@ -8125,13 +8534,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             | Binding::ForwardToFirstUse(..)
             | Binding::Phi(..)
             | Binding::LoopPhi(..)
+            | Binding::Gated(..)
             | Binding::Narrow(..)
             | Binding::AssignToAttribute(..)
             | Binding::AssignToSubscript(..)
             | Binding::Delete(..)
-            | Binding::ClearFacets(..)
-            | Binding::OuterClassTypeParameter(..)
-            | Binding::PossibleLegacyTParam(..) => {
+            | Binding::ClearFacets(..) => {
                 // These forms require propagating attribute narrowing information, so they
                 // are handled in `binding_to_type_info`
                 self.binding_to_type_info(binding, errors).into_ty()
@@ -8148,9 +8556,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             Binding::SuppressedException(x) => {
                 let body_terminates = x.body.is_none_or(|body| self.get_idx(body).ty().is_never());
                 if body_terminates
-                    && !x.contexts.iter().any(|context| {
-                        self.context_manager_suppresses(self.get_idx(*context).ty(), x.kind)
-                    })
+                    && !x
+                        .exits
+                        .iter()
+                        .any(|exit| self.exit_may_suppress(self.get_idx(*exit).ty()))
                 {
                     self.heap.mk_never()
                 } else {
@@ -8228,6 +8637,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     None,
                 )
             }
+            Binding::PatternMatchMappingRest(subject) => {
+                // A member of the subject that is not a mapping does not match the pattern.
+                let subject = self.get_idx(*subject);
+                self.distribute_over_union(subject.ty(), |mapping| {
+                    self.unwrap_mapping(mapping).map_or_else(
+                        || self.heap.mk_never(),
+                        |(key, value)| self.heap.mk_class_type(self.stdlib.dict(key, value)),
+                    )
+                })
+            }
             Binding::PatternMatchClassPositional(pattern) => self
                 .binding_to_type_pattern_match_class_positional(
                     pattern.1, pattern.2, pattern.3, errors,
@@ -8251,7 +8670,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 x.annotation,
                 x.receiver_idx,
                 &x.expr,
-                &x.legacy_tparams,
                 x.is_in_function_scope,
                 x.class_key,
                 x.attrs_field_specifier,
@@ -8325,6 +8743,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
             Binding::ContextValue(ann, e, range, kind, _) => {
                 self.binding_to_type_context_value(*ann, *e, *range, *kind, errors)
+            }
+            Binding::ContextExit(context, kind) => {
+                self.context_exit_with_exception(self.get_idx(*context).ty(), *kind)
             }
             Binding::UnpackedValue(value) => self.binding_to_type_unpacked_value(
                 value.annotation,
@@ -8495,7 +8916,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             x.calls_super_method,
             x.class_key.as_ref(),
             &x.decorators,
-            &x.legacy_tparams,
+            x.legacy_tparams,
             x.type_shape_dsl_def.clone(),
             errors,
         )
@@ -8717,7 +9138,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Untype a `typing.Self` special form by substituting the concrete
     /// `Type::SelfType` for the enclosing class. Called from
     /// `untype_opt`'s `Type::Type[SpecialForm(SelfType)]` arm. The
-    /// enclosing class is recovered from the bind-time `class_scopes`
+    /// enclosing class is recovered from the bind-time `body_scopes`
     /// side table on `Bindings`.
     fn untype_self(&self, range: TextRange, errors: &ErrorCollector) -> Type {
         let Some(class_idx) = self.bindings().enclosing_class(range) else {
@@ -8815,11 +9236,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             // Only the quantified kinds get a kind check from the validator;
             // `Args`/`Kwargs` pass through unchanged but must be listed
             // here so they don't fall to the `_ => None` "not a type" default.
-            ty @ (Type::TypeVar(_)
-            | Type::ParamSpec(_)
-            | Type::TypeVarTuple(_)
-            | Type::Args(_)
-            | Type::Kwargs(_)) => {
+            // A type variable read is the runtime object; where it is interpreted as a type, it
+            // names the type parameter that the definitions around `range` give it, if any.
+            ty @ (Type::TypeVar(_) | Type::ParamSpec(_) | Type::TypeVarTuple(_)) => {
+                let ty = match self.legacy_tparam_read(&ty, range) {
+                    Some(q) => q.to_type(self.heap),
+                    None => ty,
+                };
+                Some(self.validate_untyped_type_var_context(ty, range, errors, context))
+            }
+            ty @ (Type::Args(_) | Type::Kwargs(_)) => {
                 Some(self.validate_untyped_type_var_context(ty, range, errors, context))
             }
             Type::Type(t) => {
@@ -8845,7 +9271,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     Type::SpecialForm(SpecialForm::SelfType) => {
                         // `typing.Self` substitutes to the concrete `SelfType` of
                         // the enclosing class, recovered from the bind-time
-                        // `class_scopes` side table on `Bindings`.
+                        // `body_scopes` side table on `Bindings`.
                         Some(self.untype_self(range, errors))
                     }
                     _ => Some(self.validate_untyped_type_var_context(*t, range, errors, context)),
@@ -8862,8 +9288,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let mut aliased_type =
                     self.untype_opt_impl(ta.as_type(), range, errors, context, annotated_metadata)?;
                 if let Type::Union(f) = &mut aliased_type {
-                    f.display_name =
-                        IdentityIgnored(Some((self.module().name(), (*ta.name).clone())));
+                    f.display_name = IdentityIgnored(
+                        (!ta.is_generic.0).then(|| (self.module().name(), (*ta.name).clone())),
+                    );
                 }
                 Some(aliased_type)
             }
@@ -8872,6 +9299,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             // to avoid a cycle.
             Type::TypeAlias(ta) if matches!(&*ta, TypeAliasData::Ref(_)) => {
                 Some(Type::UntypedAlias(ta))
+            }
+            Type::Unpack(inner, kind)
+                if let Type::TypeVarTuple(_) = &*inner
+                    && let Some(q) = self.legacy_tparam_read(&inner, range) =>
+            {
+                Some(self.heap.mk_unpack(q.to_type(self.heap), kind))
             }
             t @ Type::Unpack(..)
                 if matches!(
@@ -8895,6 +9328,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             // A quantified *value* (e.g. an `IntVar` used in value position) is
             // validated like its type form: convert via `to_type` so the same
             // kind check applies.
+            Type::QuantifiedValue(q) | Type::ArgsValue(q) | Type::KwargsValue(q)
+                if !self.scoped_class_tparam_in_scope(&q, range) =>
+            {
+                self.error(
+                    errors,
+                    range,
+                    ErrorKind::InvalidTypeVar,
+                    format!("Type variable `{}` is not in scope", q.name()),
+                );
+                Some(self.heap.mk_any_error())
+            }
             Type::QuantifiedValue(q) => Some(self.validate_untyped_type_var_context(
                 q.to_type(self.heap),
                 range,
@@ -9352,6 +9796,22 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             // An ellipsis in a type form does not require the runtime EllipsisType class.
             // Type parameter defaults can be resolved before Stdlib is populated.
             Expr::EllipsisLiteral(_) => Type::Ellipsis,
+            // `P.args` and `P.kwargs` are type forms of the type parameter that `P` names where
+            // it is read, if any. Otherwise they are ordinary attributes, which are not types.
+            Expr::Attribute(x)
+                if (x.attr.id == "args" || x.attr.id == "kwargs")
+                    && let Some(q) = self.legacy_tparam_read(
+                        &self.expr_infer(&x.value, &self.error_swallower()),
+                        x.value.range(),
+                    )
+                    && q.kind() == QuantifiedKind::ParamSpec =>
+            {
+                if x.attr.id == "args" {
+                    self.heap.mk_args(q)
+                } else {
+                    self.heap.mk_kwargs(q)
+                }
+            }
             Expr::List(x)
                 if matches!(
                     type_form_context,

@@ -684,6 +684,47 @@ w = [(s := 5) if sys.version_info >= (3, 99) else 6 for _ in range(1)]
 "#,
 );
 
+// A test that the configuration rules out still runs, and control continues past it on the
+// path on which it is false, which keeps what the test assigned.
+testcase!(
+    test_walrus_in_ruled_out_if_test,
+    TestEnv::new_with_platform(PythonPlatform::linux()),
+    r#"
+import sys
+from typing import assert_type
+def foo() -> int: ...
+
+if sys.platform == "win32":
+    pass
+elif (n := foo()) and sys.platform == "darwin":
+    pass
+assert_type(n, int)
+
+if (k := foo()) and sys.platform == "win32":
+    pass
+assert_type(k, int)
+
+if sys.platform == "win32":
+    pass
+elif (j := foo()) and sys.platform == "darwin":
+    pass
+else:
+    assert_type(j, int)
+
+def f(c: bool, d: bool) -> None:
+    if c:
+        return
+    elif (m := foo()) and sys.platform == "darwin":
+        pass
+    assert_type(m, int)
+    if c:
+        return
+    elif (p := foo()) and d:
+        pass
+    assert_type(p, int)
+"#,
+);
+
 testcase!(
     test_inactive_code,
     TestEnv::new().enable_inactive_code_error(),
@@ -708,9 +749,105 @@ elif sys.version_info >= (3, 0):
 else:
     print(3)  # E: inactive
 
-# A `while` body guarded by the environment is still checked, so it is not inactive.
 while sys.version_info < (3, 0):
-    w: int = ""  # E: `Literal['']` is not assignable to `int`
+    w: int = ""  # E: inactive
+"#,
+);
+
+// A test that the configuration decides is false still runs, so it is checked even though
+// its suite is skipped. Operands after one that decides the test, and tests after a suite
+// that the configuration chooses, do not run under this configuration, so they stay
+// unchecked, as the operands of a conditional expression do.
+testcase!(
+    test_statically_false_test_is_checked,
+    TestEnv::new_with_platform(PythonPlatform::linux()),
+    r#"
+import sys
+from typing import TYPE_CHECKING
+
+def foo() -> int: ...
+
+if undefined_a and sys.platform == "win32":  # E: Could not find name `undefined_a`
+    pass
+elif undefined_b and sys.platform == "darwin":  # E: Could not find name `undefined_b`
+    pass
+if foo(1) and sys.version_info < (3, 0):  # E: Expected 0 positional arguments
+    pass
+if sys.platform == "win32":
+    pass
+elif foo(2) and not TYPE_CHECKING:  # E: Expected 0 positional arguments
+    pass
+
+def bar() -> None:
+    if undefined_c and sys.platform == "win32":  # E: Could not find name `undefined_c`
+        pass
+
+class Baz:
+    if undefined_d and not TYPE_CHECKING:  # E: Could not find name `undefined_d`
+        x = 1
+
+if sys.platform == "win32" and undefined_e:
+    pass
+if sys.platform == "linux":
+    pass
+elif undefined_f:
+    pass
+
+assert undefined_h or sys.version_info >= (3, 0)  # E: Could not find name `undefined_h`
+"#,
+);
+
+// An operand that the configuration decides short-circuits a boolean operation, so the
+// operands after it, which never run under this configuration, are not checked.
+testcase!(
+    test_operand_decided_by_environment_short_circuits,
+    TestEnv::new_with_platform(PythonPlatform::linux()),
+    r#"
+import subprocess
+import sys
+from typing import Literal, assert_type
+
+def foo() -> bool: ...
+
+if sys.platform == "win32" and subprocess.CREATE_NO_WINDOW:
+    pass
+x = 1 if sys.platform == "win32" and subprocess.CREATE_NO_WINDOW else 2
+assert_type(sys.platform == "win32" and subprocess.CREATE_NO_WINDOW, Literal[False])
+assert_type(sys.platform == "linux" or subprocess.CREATE_NO_WINDOW, Literal[True])
+assert_type((sys.platform == "win32" and "foo") or "bar", Literal["bar"])
+assert_type(foo() and sys.platform == "win32" and subprocess.CREATE_NO_WINDOW, Literal[False])
+foo() and subprocess.CREATE_NO_WINDOW  # E: No attribute `CREATE_NO_WINDOW` in module `subprocess`
+"#,
+);
+
+// The environment idioms themselves are neither redundant conditions nor implicit `bool`s.
+testcase!(
+    test_statically_false_environment_idioms,
+    TestEnv::new_with_platform(PythonPlatform::linux())
+        .enable_implicit_bool_error()
+        .enable_inactive_code_error(),
+    r#"
+import os
+import sys
+import typing
+from typing import TYPE_CHECKING
+
+if sys.platform == "win32":
+    pass  # E: inactive
+elif sys.platform.startswith("darwin"):
+    pass  # E: inactive
+if sys.platform in ("win32", "cygwin"):
+    pass  # E: inactive
+if os.name == "nt":
+    pass  # E: inactive
+if sys.version_info < (3, 0):
+    pass  # E: inactive
+if sys.version_info[0] == 2:
+    pass  # E: inactive
+if not typing.TYPE_CHECKING:
+    pass  # E: inactive
+if not TYPE_CHECKING:
+    pass  # E: inactive
 "#,
 );
 
@@ -738,5 +875,258 @@ if TYPE_CHECKING:
 else:
     x = 1  # pyrefly: ignore[inactive-code]
     y = 2
+"#,
+);
+
+// A `while` loop whose test the configuration rules out is skipped like an `if` suite whose test
+// it rules out: nothing in the body is checked, and the body is reported as inactive when the
+// test reads the environment, or as unreachable when it does not.
+testcase!(
+    test_while_ruled_out_by_configuration,
+    TestEnv::new_with_platform(PythonPlatform::linux()).enable_inactive_code_error(),
+    r#"
+import os
+import sys
+
+def foo() -> bool: ...
+
+while sys.platform == "win32":
+    bar  # E: inactive
+    x: int = ""
+while foo() and sys.platform == "win32":
+    bar  # E: inactive
+    x: int = ""
+while sys.version_info < (3, 0) and foo():
+    bar  # E: inactive
+    x: int = ""
+while not (foo() or os.name == "posix"):
+    bar  # E: inactive
+    x: int = ""
+while False:
+    bar  # E: This code is unreachable
+    x: int = ""
+while foo() and False:
+    bar  # E: This code is unreachable
+    x: int = ""
+"#,
+);
+
+// The test of a `while` loop that the configuration rules out still runs, and so does the `else`
+// clause, since control leaves the loop through the false test.
+testcase!(
+    test_while_ruled_out_test_and_else_checked,
+    TestEnv::new_with_platform(PythonPlatform::linux()).enable_inactive_code_error(),
+    r#"
+import sys
+
+while bar and sys.platform == "win32":  # E: Could not find name `bar`
+    pass  # E: inactive
+else:
+    x: int = ""  # E: `Literal['']` is not assignable to `int`
+while False:
+    pass  # E: This code is unreachable
+else:
+    y: int = ""  # E: `Literal['']` is not assignable to `int`
+"#,
+);
+
+// A name that only a skipped `while` body defines behaves like one that only a skipped `if` suite
+// defines.
+testcase!(
+    test_while_ruled_out_defines_name,
+    TestEnv::new_with_platform(PythonPlatform::linux()),
+    r#"
+import sys
+
+if sys.platform == "win32":
+    a = 1
+print(a)  # E: Could not find name `a`
+while sys.platform == "win32":
+    b = 1
+print(b)  # E: Could not find name `b`
+if False:
+    c = 1  # E: This code is unreachable
+print(c)  # E: Could not find name `c`
+while False:
+    d = 1  # E: This code is unreachable
+print(d)  # E: Could not find name `d`
+
+def foo() -> None:
+    if sys.platform == "win32":
+        a = 1
+    print(a)  # E: `a` is uninitialized
+    while sys.platform == "win32":
+        b = 1
+    print(b)  # E: `b` is uninitialized
+    if False:
+        c = 1  # E: This code is unreachable
+    print(c)  # E: `c` is uninitialized
+    while False:
+        d = 1  # E: This code is unreachable
+    print(d)  # E: `d` is uninitialized
+"#,
+);
+
+// Python decides that a function is a generator from its syntax, so a `yield` in a skipped body
+// still makes it one.
+testcase!(
+    test_while_ruled_out_yield,
+    TestEnv::new_with_platform(PythonPlatform::linux()),
+    r#"
+import sys
+from typing import AsyncGenerator, Generator
+
+def foo() -> Generator[int, None, None]:
+    while sys.platform == "win32":
+        yield 1
+
+def bar() -> Generator[int, None, None]:
+    while False:
+        yield 1
+
+async def baz() -> AsyncGenerator[int, None]:
+    while sys.platform == "win32":
+        yield 1
+"#,
+);
+
+// Python decides a function's locals from every binding in its body, so a binding in a skipped
+// `while` body makes the name local to the whole function, as one in a skipped `if` suite does.
+// At module scope, the skipped body leaves the earlier definition in place.
+testcase!(
+    test_while_ruled_out_binding_makes_local,
+    TestEnv::new_with_platform(PythonPlatform::linux()),
+    r#"
+import sys
+from typing import Literal, assert_type
+
+x = 1
+
+def if_local() -> None:
+    if sys.platform == "win32":
+        x = 2
+    print(x)  # E: `x` is uninitialized
+
+def while_local() -> None:
+    while sys.platform == "win32":
+        x = 2
+    print(x)  # E: `x` is uninitialized
+
+def while_false_local() -> None:
+    while False:
+        x = 2  # E: This code is unreachable
+    print(x)  # E: `x` is uninitialized
+
+def while_local_only() -> None:
+    while sys.platform == "win32":
+        y = 2
+    print(y)  # E: `y` is uninitialized
+
+while sys.platform == "win32":
+    x = 4
+assert_type(x, Literal[1])
+"#,
+);
+
+// Python applies a `global` or `nonlocal` declaration to the whole function, even in a suite that
+// never runs, and reports an assignment before it. A skipped `while` body behaves as a skipped `if`
+// suite does.
+testcase!(
+    test_while_ruled_out_declaration,
+    TestEnv::new_with_platform(PythonPlatform::linux()),
+    r#"
+import sys
+from typing import Literal, assert_type
+
+x = 1
+
+def if_global() -> None:
+    if sys.platform == "win32":
+        global x
+    assert_type(x, Literal[1])
+    x = 3
+
+def while_global() -> None:
+    while sys.platform == "win32":
+        global x
+    assert_type(x, Literal[1])
+    x = 3
+
+def if_assigned_before() -> None:
+    x = 2
+    if sys.platform == "win32":
+        global x  # E: `x` was assigned in the current scope before the global declaration
+
+def while_assigned_before() -> None:
+    x = 2
+    while sys.platform == "win32":
+        global x  # E: `x` was assigned in the current scope before the global declaration
+
+def outer() -> None:
+    z = 1
+    def if_nonlocal() -> None:
+        if False:
+            nonlocal z  # E: This code is unreachable
+        assert_type(z, Literal[1])
+        z = 2
+    def while_nonlocal() -> None:
+        while False:
+            nonlocal z  # E: This code is unreachable
+        assert_type(z, Literal[1])
+        z = 2
+"#,
+);
+
+// A loop in code that is already unreachable gets no hint of its own, and a loop whose test the
+// configuration makes true is checked as usual.
+testcase!(
+    test_while_ruled_out_in_unreachable_code,
+    TestEnv::new_with_platform(PythonPlatform::linux()).enable_inactive_code_error(),
+    r#"
+import sys
+
+def foo() -> None:
+    return
+    while sys.platform == "win32":  # E: This code is unreachable
+        pass
+    while False:
+        pass
+
+def bar() -> int:
+    while sys.platform == "linux":
+        x: int = ""  # E: `Literal['']` is not assignable to `int`
+    return 1
+"#,
+);
+
+// The body of a loop that the configuration rules out binds nothing on a back edge of a loop
+// around it, as the suite of an `if` clause that it rules out does, so a name that only that body
+// binds is unset in the outer loop and after it.
+testcase!(
+    test_while_ruled_out_in_loop_binds_nothing_on_back_edge,
+    TestEnv::new_with_platform(PythonPlatform::linux()),
+    r#"
+import sys
+
+def ruled_out_while(items: list[int]) -> None:
+    for _ in items:
+        while sys.platform == "win32":
+            x = 1
+        print(x)  # E: `x` is uninitialized
+    print(x)  # E: `x` is uninitialized
+
+def ruled_out_if(items: list[int]) -> None:
+    for _ in items:
+        if sys.platform == "win32":
+            x = 1
+        print(x)  # E: `x` is uninitialized
+    print(x)  # E: `x` is uninitialized
+
+def while_false(items: list[int]) -> None:
+    for _ in items:
+        while False:
+            x = 1  # E: This code is unreachable
+        print(x)  # E: `x` is uninitialized
+    print(x)  # E: `x` is uninitialized
 "#,
 );

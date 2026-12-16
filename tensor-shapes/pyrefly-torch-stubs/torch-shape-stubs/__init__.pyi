@@ -608,6 +608,7 @@ from torch._higher_order_ops import cond as cond
 from torch._lobpcg import lobpcg as lobpcg
 from torch._prims_common import DeviceLikeType
 from torch._shapes import (
+    addmm_shape,
     arange_extent,
     arange_step_extent,
     cat_shape,
@@ -656,6 +657,7 @@ from torch._shapes import (
     take_shape,
     tensordot_shape,
     tile_shape,
+    tile_variadic_shape,
     topk_shape,
     transpose_shape,
     unbind_shape,
@@ -1451,7 +1453,12 @@ class Tensor[Shape: _Shape = _Shape](_TensorBase):
         """Convert tensor to same dtype as other tensor. Shape-preserving operation."""
         ...
 
-    def cuda(self, device: Any = None) -> Self:
+    def cuda(
+        self,
+        device: Any = None,
+        non_blocking: builtins.bool = False,
+        memory_format: memory_format = preserve_format,
+    ) -> Self:
         """Move tensor to CUDA device. Shape-preserving operation."""
         ...
 
@@ -1516,6 +1523,10 @@ class Tensor[Shape: _Shape = _Shape](_TensorBase):
         """Tile tensor. Shape inference via type-level DSL."""
         ...
 
+    @overload
+    def tile[Shape: IntTuple, First: IntVar, Rest: IntTuple](
+        self: Tensor[Shape], first: _Int[First], /, *dims: *Rest
+    ) -> Tensor[tile_variadic_shape(Shape, _Int[First], Rest)]: ...
     @overload
     def tile(self, dims: list[builtins.int]) -> Tensor:
         """Tile tensor by a list of repeats. The result shape is not tracked."""
@@ -1928,16 +1939,34 @@ class Tensor[Shape: _Shape = _Shape](_TensorBase):
         """Standard deviation along dimension(s). Shape inference via meta-shape: torch.std"""
         ...
 
+    @overload
+    def var(self, unbiased: builtins.bool = True) -> Tensor[[]]: ...
+    @overload
     def var[
         Shape: IntTuple,
         Dim: Flag[builtins.int | tuple[builtins.int, ...] | None],
         Keepdim: Flag[builtins.bool],
     ](
-        self: Tensor[Shape], dim: Dim = None, keepdim: Keepdim = False
+        self: Tensor[Shape],
+        dim: Dim = None,
+        *,
+        correction: builtins.float | builtins.complex | None = None,
+        keepdim: Keepdim = False,
     ) -> Tensor[reduce_shape(Shape, Dim, Keepdim)]:
-        """Variance along dimension(s). Shape inference via meta-shape: torch.var"""
+        """Variance along dimension(s). Shape inference via meta-shape: torch.Tensor.var"""
         ...
 
+    @overload
+    def var[
+        Shape: IntTuple,
+        Dim: Flag[builtins.int | tuple[builtins.int, ...] | None],
+        Keepdim: Flag[builtins.bool],
+    ](
+        self: Tensor[Shape],
+        dim: Dim,
+        unbiased: builtins.bool = True,
+        keepdim: Keepdim = False,
+    ) -> Tensor[reduce_shape(Shape, Dim, Keepdim)]: ...
     def argmax[
         Shape: IntTuple,
         Dim: Flag[builtins.int | None],
@@ -2195,7 +2224,7 @@ class Tensor[Shape: _Shape = _Shape](_TensorBase):
         """Element-wise ceiling. Shape inference via generic fixture signature."""
         ...
 
-    def round(self) -> Self:
+    def round(self, *, decimals: builtins.int = 0) -> Self:
         """Element-wise rounding. Shape inference via generic fixture signature."""
         ...
 
@@ -3219,16 +3248,34 @@ def std[
     """Standard deviation. Shape inference via meta-shape: torch.std"""
     ...
 
+@overload
+def var(input: Tensor, unbiased: builtins.bool = True) -> Tensor[[]]: ...
+@overload
 def var[
     Shape: IntTuple,
     Dim: Flag[builtins.int | tuple[builtins.int, ...] | None],
     Keepdim: Flag[builtins.bool],
 ](
-    input: Tensor[Shape], dim: Dim = None, keepdim: Keepdim = False
+    input: Tensor[Shape],
+    dim: Dim = None,
+    *,
+    correction: builtins.float | builtins.complex | None = None,
+    keepdim: Keepdim = False,
 ) -> Tensor[reduce_shape(Shape, Dim, Keepdim)]:
-    """Variance. Shape inference via meta-shape: torch.var"""
+    """Variance along dimension(s). Shape inference via meta-shape: torch.var"""
     ...
 
+@overload
+def var[
+    Shape: IntTuple,
+    Dim: Flag[builtins.int | tuple[builtins.int, ...] | None],
+    Keepdim: Flag[builtins.bool],
+](
+    input: Tensor[Shape],
+    dim: Dim,
+    unbiased: builtins.bool = True,
+    keepdim: Keepdim = False,
+) -> Tensor[reduce_shape(Shape, Dim, Keepdim)]: ...
 def argmax[
     Shape: IntTuple,
     Dim: Flag[builtins.int | None],
@@ -4134,7 +4181,9 @@ def ceil[Shape: IntTuple](input: Tensor[Shape]) -> Tensor[Shape]:
     """Element-wise ceiling. Shape inference via generic fixture signature."""
     ...
 
-def round[Shape: IntTuple](input: Tensor[Shape]) -> Tensor[Shape]:
+def round[Shape: IntTuple](
+    input: Tensor[Shape], *, decimals: builtins.int = 0, out: Tensor | None = None
+) -> Tensor[Shape]:
     """Element-wise rounding. Shape inference via generic fixture signature."""
     ...
 
@@ -4498,13 +4547,18 @@ def fmin[Shape: IntTuple, OtherShape: IntTuple = []](
 # Advanced matmul operations
 @overload
 def tensordot[Left: IntTuple, Right: IntTuple, Dims: Flag[builtins.int]](
-    self: Tensor[Left], other: Tensor[Right], dims: Dims = 2
+    a: Tensor[Left], b: Tensor[Right], dims: Dims = 2, out: Tensor | None = None
 ) -> Tensor[tensordot_shape(Left, Right, Dims)]:
     """Tensor contraction over specified dimensions. Shape inference via meta-shape: torch.tensordot"""
     ...
 
 @overload
-def tensordot(self: Tensor, other: Tensor, dims: tuple[list[int], list[int]]) -> Tensor:
+def tensordot[Axes: Sequence[builtins.int]](
+    a: Tensor,
+    b: Tensor,
+    dims: tuple[Sequence[builtins.int], Sequence[builtins.int]] | list[Axes] | Tensor,
+    out: Tensor | None = None,
+) -> Tensor:
     """Tensor contraction over explicit axis lists.
 
     TODO(stroxler): Preserve the result shape once the V2 DSL accepts structured axis lists.
@@ -4979,10 +5033,12 @@ def view_as_real[S: IntTuple](input: Tensor[S]) -> Tensor[[*S, 2]]:
 
 def hann_window[N: IntVar](
     window_length: _Int[N],
-    periodic: bool = True,
+    periodic: builtins.bool = True,
     *,
     dtype: Any = None,
+    layout: layout | None = None,
     device: Any = None,
+    requires_grad: builtins.bool = False,
 ) -> Tensor[[N]]:
     """Create a Hann window tensor of size (window_length,)."""
     ...
@@ -5008,14 +5064,14 @@ def stft[
     """Compute an STFT for an unbatched or batched signal."""
     ...
 
-def addmm[N: IntVar, K: IntVar, M: IntVar](
-    input: Tensor[[N, M]],
+def addmm[N: IntVar, K: IntVar, M: IntVar, Bias: IntTuple](
+    input: Tensor[Bias],
     mat1: Tensor[[N, K]],
     mat2: Tensor[[K, M]],
     *,
     beta: builtins.float = 1,
     alpha: builtins.float = 1,
-) -> Tensor[[N, M]]:
+) -> Tensor[addmm_shape(Bias, _Int[N], _Int[M])]:
     """Matrix multiply with add: beta * input + alpha * (mat1 @ mat2)."""
     ...
 
@@ -5026,6 +5082,14 @@ def cross[B: IntTuple](
 ) -> Tensor[[*B, 3]]:
     """Cross product of two tensors along a dimension of size 3."""
     ...
+
+def broadcast_shapes(*shapes: Sequence[builtins.int] | builtins.int) -> Size: ...
+def _make_per_channel_quantized_tensor[Shape: IntTuple](
+    input: Tensor[Shape], scale: Tensor, zero_point: Tensor, axis: builtins.int
+) -> Tensor[Shape]: ...
+def _make_per_tensor_quantized_tensor[Shape: IntTuple](
+    input: Tensor[Shape], scale: builtins.float, zero_point: builtins.int
+) -> Tensor[Shape]: ...
 
 # Context managers
 # Define the top-level API directly because older Torch versions lack torch.compiler.

@@ -73,6 +73,26 @@ def f(x: X[int]):
 );
 
 testcase!(
+    test_specialized_union_alias_has_no_free_type_variables,
+    r#"
+from collections.abc import Sequence
+from typing import TypeAlias, TypeVar, assert_type
+
+T = TypeVar("T")
+Inner: TypeAlias = T | int
+Outer = Sequence[Inner[T]]
+
+def f(x: Outer[str]) -> None:
+    assert_type(x, Sequence[str | int])
+
+def equivalent(x: Outer[str], expanded: Sequence[str | int]) -> None:
+    f(expanded)
+    expanded = x
+    x = expanded
+"#,
+);
+
+testcase!(
     test_type_alias_missing_quantifieds,
     r#"
 from typing import TypeVar
@@ -1305,6 +1325,27 @@ D: TypeAlias = BadOuter.Inner
 "#,
 );
 
+// A narrow keeps the value that an assignment gave a name, so a type expression that reads the
+// name through a narrow is checked against that assignment, as a read without a narrow is.
+testcase!(
+    test_implicit_type_alias_read_through_narrow,
+    r#"
+def foo() -> bool: ...
+Bar = int if foo() else str
+if Bar:
+    x: Bar  # E: `Bar` is not a valid type alias: If expression cannot be used in annotations
+assert Bar is not None
+y: Bar  # E: `Bar` is not a valid type alias: If expression cannot be used in annotations
+Baz = int if foo() else str
+if foo():
+    assert Baz
+z: Baz  # E: `Baz` is not a valid type alias: If expression cannot be used in annotations
+Qux = int
+if Qux:  # E: Class name `int` used as condition
+    w: Qux
+"#,
+);
+
 testcase!(
     test_bad_implicit_type_alias_in_type_parameters,
     r#"
@@ -1885,3 +1926,14 @@ X = TypeAliasType("X", int, type_params=(T, U))
     };
     assert_ne!(t, u, "`T` and `U` must not be the same type parameter");
 }
+
+testcase!(
+    test_type_alias_type_keyword_value_with_legacy_params,
+    r#"
+from typing import TypeAliasType, TypeVar, assert_type
+T = TypeVar("T")
+A = TypeAliasType("A", value=list[T], type_params=(T,))
+def f(x: A[int]):
+    assert_type(x, list[int])
+    "#,
+);

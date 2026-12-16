@@ -2,7 +2,7 @@
 
 [package]
 name = "pyrefly_lsp_test"
-version = "1.6.0-dev.4"
+version = "1.6.0-dev.5"
 authors = ["Meta"]
 edition = "2024"
 repository = "https://github.com/pyrefly-org/pyrefly"
@@ -10,7 +10,7 @@ license = "MIT"
 publish = false
 
 [dependencies]
-anstream = "1.0.0"
+anstream = "1.0.1"
 anyhow = "1.0.105"
 crossbeam-channel = "0.5.17"
 lsp-server = "0.10.0"

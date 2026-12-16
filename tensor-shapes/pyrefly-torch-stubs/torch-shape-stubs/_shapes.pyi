@@ -25,6 +25,11 @@ def inplace_broadcast_shape(receiver: IntTuple, other: IntTuple) -> IntTuple:
     return receiver
 
 @type_shape_dsl_function
+def addmm_shape(bias: IntTuple, rows: Int, columns: Int) -> IntTuple:
+    output = dsl.IntTuple((rows, columns))
+    return inplace_broadcast_shape(output, bias)
+
+@type_shape_dsl_function
 def distribution_sample_shape(
     sample_shape: IntTuple, batch_and_event_shape: IntTuple
 ) -> IntTuple:
@@ -619,6 +624,12 @@ def tile_shape(shape: IntTuple, repeats: IntTuple) -> IntTuple:
             for index in range(len(shape))
         )
     )
+
+@type_shape_dsl_function
+def tile_variadic_shape(shape: IntTuple, first: Int, rest: IntTuple) -> IntTuple:
+    prefix = dsl.IntTuple((first,))
+    repeats = dsl.concat(prefix, rest)
+    return tile_shape(shape, repeats)
 
 @type_shape_dsl_function
 def select_shape(shape: IntTuple, dim: int, index: Int) -> IntTuple:

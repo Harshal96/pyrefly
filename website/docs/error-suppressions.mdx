@@ -191,6 +191,14 @@ row order within a file matters — so do not re-sort a `"column-ordered"` basel
 
 </Since>
 
+<Since version="1.6.0">
+
+`--update-baseline` records the matching mode in the baseline. A check fails if the
+recorded mode differs from `baseline-matching-mode`, so after changing the mode, rerun
+`--update-baseline` to rewrite the baseline.
+
+</Since>
+
 `baseline-format` controls which fields `--update-baseline` writes. `"full"`
 (default) includes all baseline metadata. `"minimal"` includes only the file,
 error kind, and the field required by the configured matching mode:
@@ -264,6 +272,31 @@ The language server can do the same pruning as you work. With `baseline-auto-upd
 baseline = "baseline.json"
 baseline-auto-update = true
 ```
+
+</Since>
+
+<Since version="1.6.0">
+
+### Reporting only the errors a change adds
+
+`pyrefly check --only-introduced-in <file>` compares the current check with the saved
+output of an earlier `pyrefly check --output-format json`. It prints only the errors
+in the file that the current check does not report, matched in the configured
+`baseline-matching-mode`, and exits with a non-zero status if there are any. Errors
+that a baseline suppressed in either check are left out.
+
+For example, CI can use **base-revision retry**: it reports only the errors that a
+change adds, compared with the base revision of the change. A clean head needs only
+the first check:
+
+```
+# On the head revision.
+pyrefly check --output-format json --output head.json
+# On the base revision, if the head check failed.
+pyrefly check --only-introduced-in head.json
+```
+
+Run both commands from the same directory.
 
 </Since>
 

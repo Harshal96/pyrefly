@@ -820,9 +820,9 @@ def f(foo: Foo):
         (isinstance(foo.x, Bar) and isinstance(foo.x.x, Bar))
         or isinstance(foo.x.x, Baz)
     ):
-        # The second operand runs where the first is false, which narrows `foo.x` too: to `Foo`
-        # where `foo.x` is not a `Bar`.
-        reveal_type(foo)  # E: revealed type: Foo (_.x: Bar | Foo, _.x.x: Bar | Baz)
+        # The second operand runs where the first is false: there `foo.x` may be a `Bar` (when only
+        # `foo.x.x` failed its test) or not, so `foo.x` joins back to its declared type `Foo`.
+        reveal_type(foo)  # E: revealed type: Foo (_.x: Foo, _.x.x: Bar | Baz)
 "#,
 );
 
@@ -1242,5 +1242,269 @@ class Foo:
                     self.x = make()
                     break
             assert_type(self.x, Any | None)
+    "#,
+);
+
+// hasattr narrowing for unions containing a single-abstract-method class.
+testcase!(
+    test_hasattr_narrows_union_with_iterable,
+    r#"
+from collections.abc import Iterable
+from typing import assert_type
+def f(v: int | Iterable[int]) -> None:
+    if hasattr(v, "__iter__"):
+        assert_type(v, Iterable[int])
+    else:
+        assert_type(v, int)
+    "#,
+);
+
+// `not hasattr` narrows only a union that names the protocol, so an `Any` or a declared but
+// unassigned attribute does not become `Never`.
+testcase!(
+    test_not_hasattr_without_single_abstract_method_member,
+    r#"
+from collections.abc import Iterable
+from typing import Any, assert_type
+class C:
+    y: int
+def f(v: Any, c: C, w: Iterable[int] | Any) -> None:
+    if not hasattr(v, "x"):
+        assert_type(v, Any)
+    if not hasattr(c, "y"):
+        assert_type(c, C)
+    if not hasattr(w, "__iter__"):
+        assert_type(w, Any)
+    "#,
+);
+
+// A loop's back edge that writes an attribute joins the loop's head, inside and after the loop.
+testcase!(
+    test_attribute_assigned_in_loop,
+    r#"
+from typing import Literal, assert_type
+
+class C:
+    x: int | str
+
+def f(c: C, b: bool) -> None:
+    c.x = 1
+    while b:
+        assert_type(c.x, Literal[1, "s"])
+        c.x = "s"
+    assert_type(c.x, Literal[1, "s"])
+    "#,
+);
+
+testcase!(
+    test_attribute_assigned_in_loop_before_break,
+    r#"
+from typing import Literal, assert_type
+
+class C:
+    x: int | str
+
+def f(c: C, b: bool, d: bool) -> None:
+    c.x = 1
+    while b:
+        if d:
+            c.x = "s"
+            break
+        c.x = 2
+    assert_type(c.x, Literal[1, 2, "s"])
+    "#,
+);
+
+testcase!(
+    test_attribute_assigned_in_loop_before_continue,
+    r#"
+from typing import Literal, assert_type
+
+class C:
+    x: int | str
+
+def f(c: C, xs: list[int], d: bool) -> None:
+    c.x = 1
+    for _ in xs:
+        assert_type(c.x, Literal[1, "s"])
+        if d:
+            c.x = "s"
+            continue
+    assert_type(c.x, Literal[1, "s"])
+    "#,
+);
+
+testcase!(
+    test_attribute_assigned_in_nested_loop,
+    r#"
+from typing import Literal, assert_type
+
+class C:
+    x: int | str
+
+def f(c: C, b: bool) -> None:
+    c.x = 1
+    while b:
+        while b:
+            c.x = "s"
+        assert_type(c.x, Literal[1, "s"])
+    assert_type(c.x, Literal[1, "s"])
+    "#,
+);
+
+// The loop writes an attribute whose inferred type comes from that write, so the loop's head, the
+// write and the class field form a cycle with the writes before the loop. The head starts that
+// cycle with the attributes written before the loop: an attribute read from the class field instead
+// would take the `Unknown` of the field's cold placeholder, which the back edge would keep.
+testcase!(
+    test_attribute_written_before_and_in_loop_infers_field,
+    r#"
+from typing import assert_type
+
+class C:
+    def m(self, n: int):
+        self.a = 0
+        self.b = ""
+        while n:
+            self.a = self.a + 1
+            n -= 1
+
+def f(c: C):
+    assert_type(c.a, int)
+    "#,
+);
+
+// A tuple that a loop's writes lengthen on each pass is widened at the loop's head, as a name's
+// tuple is, so the loop converges.
+testcase!(
+    test_tuple_attribute_lengthened_in_loop,
+    r#"
+from typing import assert_type
+
+class C:
+    def m(self, xs: list[int]) -> None:
+        self.t = ()
+        for x in xs:
+            self.t = self.t + (x,)
+        assert_type(self.t, tuple[int, ...])
+    "#,
+);
+
+// The class field `f` is inferred from a value that reads `self` after the loop, so the loop's head
+// is in the cycle through `f`, and its first answer comes from a value without `f`. The loop does
+// not write `f`, so the head keeps the narrow of `f` that enters the loop.
+testcase!(
+    test_attribute_not_written_in_loop_keeps_narrow,
+    r#"
+from typing import assert_type
+
+class C:
+    def m(self, xs: list[str], s: str | None) -> None:
+        self.names = {}
+        self.f = [False, ""]
+        for x in xs:
+            self.names[x] = x
+        if s:
+            self.f = (self.names, s)
+        else:
+            assert_type(self.f, list[bool | str])
+            self.f[0] = "a"
+    "#,
+);
+
+testcase!(
+    test_item_assigned_in_loop,
+    r#"
+from typing import Literal, assert_type
+
+def f(d: dict[str, int | str], b: bool) -> None:
+    d["k"] = 1
+    while b:
+        assert_type(d["k"], Literal[1, "s"])
+        d["k"] = "s"
+    assert_type(d["k"], Literal[1, "s"])
+    "#,
+);
+
+// A container that the entry entering a loop holds without facets keeps the type that its first
+// use infers, even when nested loops write its items.
+testcase!(
+    test_item_assigned_in_nested_loop_of_empty_dict,
+    r#"
+from typing import assert_type
+
+def f(xs: list[int]) -> None:
+    d = {}
+    for c in xs:
+        for i in xs:
+            d[str(i)] = str(c)
+    assert_type(d, dict[str, str])
+    "#,
+);
+
+// A store into an item of a name's item writes only the items below it, so the loop's head keeps
+// what it knows of the item itself.
+testcase!(
+    test_store_into_item_of_item_in_loop,
+    r#"
+from typing import assert_type
+
+def f(keys: list[str], counts: dict[str, int]) -> None:
+    d = {"n": 0, "counts": counts}
+    d["n"] += 1
+    for k in keys:
+        d["counts"][k] += 1
+        assert_type(d["counts"], dict[str, int])
+    assert_type(d["counts"], dict[str, int])
+    "#,
+);
+
+// A store into an attribute of a name's attribute writes only the attributes below it, so the
+// loop's head keeps the attribute's narrow.
+testcase!(
+    test_store_into_attribute_of_attribute_in_loop,
+    r#"
+from typing import assert_type
+
+class Inner:
+    y: int
+
+class Outer:
+    inner: Inner | None
+
+def f(o: Outer, xs: list[int]) -> None:
+    o.inner = Inner()
+    for v in xs:
+        o.inner.y = v
+        assert_type(o.inner, Inner)
+    assert_type(o.inner, Inner)
+    "#,
+);
+
+// A read at the head of a loop whose back edges only write the items of an empty container is a
+// use of the container, so the container's first use still infers its type when a nested function
+// fills it in a loop.
+testcase!(
+    test_empty_dict_filled_in_loop_of_nested_function,
+    r#"
+from typing import Iterator, assert_type
+
+class Node: ...
+
+class Group(Node):
+    def __iter__(self) -> Iterator[Node]: ...
+
+def handle(groups, hints):
+    def place(group, local_hints):
+        if isinstance(group, Group):
+            for member in group:
+                owner[member] = group
+        else:
+            owner[group] = group
+
+    owner = {}
+    for g in groups:
+        place(g, hints)
+    assert_type(owner, dict[Node, Group])
     "#,
 );
